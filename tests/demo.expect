@@ -8,6 +8,9 @@ DENIED store
 DENIED exec
 DENIED xcall
 DENIED ecall
+DENIED store
+code shared by
+DENIED pointer to
 sshd: alice from 198.51.100.7: accepted
 sshd: root from 203.0.113.66: denied
 !kernel: exec

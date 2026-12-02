@@ -39,6 +39,8 @@ static void handle(const struct login *login) {
   puts(" from ");
   puts(login->from);
   puts(accepted == 1 ? ": accepted\n" : ": denied\n");
+
+  notify("STATUS=listening");
 }
 
 int main(void) {

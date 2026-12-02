@@ -5,6 +5,8 @@
  */
 #include "lzma.h"
 
+#include <xnix.h>
+
 #define CRC_INITIAL 0xffffffffu
 #define CRC_POLYNOMIAL 0xedb88320u
 #define BITS_PER_BYTE 8
@@ -14,6 +16,9 @@ void lzma_resolve(void);
 
 long lzma_crc32(const char *data, unsigned long len) {
   lzma_resolve();
+
+  /* Checksum what the caller lent, and nothing the caller merely pointed at. */
+  xcheck(data, len);
 
   unsigned int crc = CRC_INITIAL;
   for (unsigned long i = 0; i < len; i++) {

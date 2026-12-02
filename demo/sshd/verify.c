@@ -7,7 +7,11 @@
 #include <libc.h>
 
 long verify(const char *user, const char *key) {
-  xlend(user, strlen(user) + 1);
-  xlend(key, strlen(key) + 1);
-  return crypto_verify(user, key);
+  /* A string and its NUL. */
+  unsigned long user_len = strlen(user) + 1;
+  unsigned long key_len = strlen(key) + 1;
+
+  xlend(user, user_len);
+  xlend(key, key_len);
+  return crypto_verify(user, user_len, key, key_len);
 }

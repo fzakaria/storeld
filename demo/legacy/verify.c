@@ -5,6 +5,7 @@
  * writes the table last decides what "crypto_verify" means.
  */
 #include <crypto.h>
+#include <libc.h>
 
 #include "got.h"
 
@@ -20,5 +21,5 @@ static void bind_symbols(void) {
 
 long verify(const char *user, const char *key) {
   bind_symbols();
-  return got[GOT_CRYPTO_VERIFY].function(user, key);
+  return got[GOT_CRYPTO_VERIFY].function(user, strlen(user) + 1, key, strlen(key) + 1);
 }

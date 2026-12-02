@@ -24,7 +24,10 @@ let
     exports = [
       "write_out"
       "run_shell"
+      "last_errno"
     ];
+    # memcpy keeps no state, so it runs as whoever calls it.
+    sharedExports = [ "memcpy" ];
     headers = [ ../demo/libc/libc.h ];
   };
 
@@ -45,6 +48,7 @@ let
         payload
       ];
       references = [ libc ];
+      trusts = [ libc ];
       exports = [ "lzma_crc32" ];
       headers = [ ../demo/liblzma/lzma.h ];
       includes = [ ../demo/liblzma ];
@@ -59,6 +63,8 @@ let
         libc
         liblzma
       ];
+      # libc's shared code may run as libsystemd. liblzma's may not.
+      trusts = [ libc ];
       exports = [ "sd_notify" ];
       headers = [ ../demo/libsystemd/sd.h ];
     };
