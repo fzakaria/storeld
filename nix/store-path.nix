@@ -15,8 +15,13 @@
   srcs ? [ ],
   # Store paths this one may call. The position in the list is the slot.
   references ? [ ],
-  # Functions other store paths may call.
+  # Functions other store paths may call. The code runs as this store path.
   exports ? [ ],
+  # Functions other store paths may borrow. The code runs as its caller,
+  # with the caller's memory and none of this store path's data.
+  sharedExports ? [ ],
+  # References whose shared code may run as this store path.
+  trusts ? [ ],
   # The exported function a machine starts in, for a root.
   entry ? null,
   # Headers for the store paths built against this one.
@@ -86,6 +91,8 @@ pkgs.stdenvNoCC.mkDerivation {
       --nm ${toolchain.prefix}nm \
       ${lib.concatMapStringsSep " " (ref: "--ref ${ref}/${ref.image}") references} \
       ${lib.concatMapStringsSep " " (symbol: "--export ${symbol}") exports} \
+      ${lib.concatMapStringsSep " " (symbol: "--share ${symbol}") sharedExports} \
+      ${lib.concatMapStringsSep " " (ref: "--trust ${ref}/${ref.image}") trusts} \
       ${lib.concatStringsSep " " (lib.mapAttrsToList (n: v: "--syscall ${n}=${toString v}") syscalls)} \
       ${lib.optionalString (entry != null) "--entry ${entry}"} \
       -o glue.s "''${objects[@]}"

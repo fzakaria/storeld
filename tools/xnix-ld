@@ -48,6 +48,11 @@ CLOSURE_ALIGN = 8
 # The symbol the generated thunk for an export is known by.
 EXPORT_PREFIX = "__xexport_"
 
+# The two instructions an export can start with. See include/xnix/encoding.h.
+INSN = struct.Struct("<I")
+XENTRY = 0x64902013
+XSHARE = 0x64A02013
+
 # Relocations that put an absolute address in an object. An image is
 # never patched at load time, so an object with one cannot be linked.
 ABSOLUTE_RELOCATIONS = {"R_RISCV_32", "R_RISCV_64"}
@@ -85,6 +90,8 @@ class Import:
 class Export:
     offset: int
     name: str
+    # Whether the export starts with xshare: its code runs as whoever calls it.
+    shared: bool = False
 
 
 @dataclass
@@ -106,10 +113,16 @@ class Image:
     def hash(self) -> bytes:
         return hashlib.sha256(self.data).digest()
 
-    def export_offset(self, symbol: str) -> int | None:
+    def export_named(self, symbol: str) -> Export | None:
         for export in self.exports:
             if export.name == symbol:
-                return export.offset
+                return export
+        return None
+
+    def export_at(self, offset: int) -> Export | None:
+        for export in self.exports:
+            if export.offset == offset:
+                return export
         return None
 
 
@@ -162,7 +175,13 @@ def parse_image(data: bytes) -> Image:
 
     for i in range(nexports):
         offset, symbol_off = EXPORT.unpack_from(data, exports_off + i * EXPORT.size)
-        image.exports.append(Export(offset, string_at(data, symbol_off)))
+        export = Export(offset, string_at(data, symbol_off))
+
+        # The first instruction of an export says how the export is entered.
+        # A kernel's exports are system call numbers and have no instruction.
+        if image.kind == Kind.STORE_PATH and offset + INSN.size <= len(data):
+            export.shared = INSN.unpack_from(data, offset)[0] == XSHARE
+        image.exports.append(export)
 
     return image
 
@@ -190,26 +209,39 @@ def nm_symbols(nm: str, objects: list[Path], flag: str) -> set[str]:
     return symbols
 
 
-def resolve_imports(undefined: set[str], refs: list[Image]) -> list[Import]:
+def resolve_imports(undefined: set[str], refs: list[Image], trusted: set[bytes]) -> list[Import]:
     """Find each undefined symbol among the exports of the references.
 
     The first reference that exports a symbol provides the symbol, the
     way the first library on a link line does.
+
+    A shared export runs with the memory of the store path being built,
+    so its reference has to be one of the trusted hashes.
     """
     imports = []
     missing = []
+    untrusted = []
     for symbol in sorted(undefined):
         for slot, ref in enumerate(refs):
-            offset = ref.export_offset(symbol)
-            if offset is not None:
-                imports.append(Import(slot, offset, symbol))
-                break
+            export = ref.export_named(symbol)
+            if export is None:
+                continue
+            if export.shared and ref.hash not in trusted:
+                untrusted.append(f"{symbol} from {ref.name}")
+            imports.append(Import(slot, export.offset, symbol))
+            break
         else:
             missing.append(symbol)
 
     if missing:
         names = ", ".join(missing)
         sys.exit(f"xnix-ld: undefined: {names}: no reference exports them")
+    if untrusted:
+        listing = "\n  ".join(untrusted)
+        sys.exit(
+            "xnix-ld: these imports are shared code, which would run with this\n"
+            "store path's memory, and their reference is not trusted:\n  " + listing
+        )
     return imports
 
 
@@ -238,6 +270,7 @@ def glue_assembly(
     refs: list[Image],
     imports: list[Import],
     exports: list[str],
+    shared_exports: list[str],
     syscalls: dict[str, int],
     entry: str | None,
 ) -> str:
@@ -248,7 +281,8 @@ def glue_assembly(
     they are.
     """
     strings = Strings()
-    export_count = len(exports) + len(syscalls)
+    all_exports = exports + shared_exports
+    export_count = len(all_exports) + len(syscalls)
     entry_value = EXPORT_PREFIX + entry if entry else "0"
 
     lines = [
@@ -295,7 +329,7 @@ def glue_assembly(
 
     # Exports: for the store paths that will be built against this one.
     lines += ["", ".Lxnix_exports:"]
-    for symbol in exports:
+    for symbol in all_exports:
         lines += [f"    .4byte {EXPORT_PREFIX}{symbol}", f"    .4byte {strings.label(symbol)}"]
     for symbol, number in syscalls.items():
         lines += [f"    .4byte {number}", f"    .4byte {strings.label(symbol)}"]
@@ -314,15 +348,15 @@ def glue_assembly(
             f"    xtail {index}",
         ]
 
-    # One thunk per export. xentry is where an xcall may land, and xret
-    # is the only way back to the caller.
+    # One thunk per export. xentry and xshare are where an xcall may
+    # land, and xret is the only way back to the caller.
     lines += ["", '    .section .text.xnix.exports, "ax", @progbits']
-    for symbol in exports:
+    for symbol in all_exports:
         lines += [
             "    .balign 4",
             f"    .globl {EXPORT_PREFIX}{symbol}",
             f"{EXPORT_PREFIX}{symbol}:",
-            "    xentry",
+            "    xshare" if symbol in shared_exports else "    xentry",
             f"    call {symbol}",
             "    xret",
         ]
@@ -337,10 +371,11 @@ def command_glue(args: argparse.Namespace) -> None:
     # What the objects use and do not define has to come from a reference.
     defined = nm_symbols(args.nm, args.objects, "--defined-only")
     undefined = nm_symbols(args.nm, args.objects, "--undefined-only") - defined
-    imports = resolve_imports(undefined, refs)
+    trusted = {read_image(path).hash for path in args.trust}
+    imports = resolve_imports(undefined, refs, trusted)
 
     # An export has to exist for the thunk to call.
-    for symbol in args.export:
+    for symbol in args.export + args.share:
         if symbol not in defined:
             sys.exit(f"xnix-ld: export {symbol} is not defined by any object")
 
@@ -350,7 +385,9 @@ def command_glue(args: argparse.Namespace) -> None:
         syscalls[symbol] = int(number)
 
     args.output.write_text(
-        glue_assembly(args.name, kind, refs, imports, args.export, syscalls, args.entry)
+        glue_assembly(
+            args.name, kind, refs, imports, args.export, args.share, syscalls, args.entry
+        )
     )
 
 
@@ -401,7 +438,16 @@ def short_hash(digest: bytes) -> str:
     return digest.hex()[:12]
 
 
-def image_as_json(image: Image) -> dict:
+def import_is_shared(image: Image, imported: Import, by_hash: dict[bytes, Image]) -> bool | None:
+    """Whether an import is shared code, or None if its reference was not given."""
+    callee = by_hash.get(image.refs[imported.slot].hash)
+    if callee is None:
+        return None
+    export = callee.export_at(imported.offset)
+    return export is not None and export.shared
+
+
+def image_as_json(image: Image, by_hash: dict[bytes, Image]) -> dict:
     """An image as the JSON that `audit --json` prints."""
     return {
         "path": image.name,
@@ -412,17 +458,31 @@ def image_as_json(image: Image) -> dict:
         "entry": image.entry,
         "refs": [{"sha256": ref.hash.hex(), "path": ref.path} for ref in image.refs],
         "imports": [
-            {"slot": imported.slot, "offset": imported.offset, "name": imported.name}
+            {
+                "slot": imported.slot,
+                "offset": imported.offset,
+                "name": imported.name,
+                "shared": import_is_shared(image, imported, by_hash),
+            }
             for imported in image.imports
         ],
-        "exports": [{"offset": export.offset, "name": export.name} for export in image.exports],
+        "exports": [
+            {"offset": export.offset, "name": export.name, "shared": export.shared}
+            for export in image.exports
+        ],
     }
 
 
 def command_audit(args: argparse.Namespace) -> None:
     images = [read_image(path) for path in args.images]
+
+    # Whether an import is shared code is written in the reference, not in
+    # the importer, so the answer is known for the references given.
+    by_hash = {image.hash: image for image in images}
+    by_hash |= {image.hash: image for image in map(read_image, args.ref)}
+
     if args.json:
-        json.dump([image_as_json(image) for image in images], sys.stdout, indent=2)
+        json.dump([image_as_json(image, by_hash) for image in images], sys.stdout, indent=2)
         print()
         return
 
@@ -442,13 +502,17 @@ def command_audit(args: argparse.Namespace) -> None:
         if not image.imports:
             print("  imports nothing")
         for index, imported in enumerate(image.imports):
+            note = ""
+            if import_is_shared(image, imported, by_hash):
+                note = "  shared: runs as this store path"
             print(
                 f"  import {index:<3} {imported.name:<16} = slot {imported.slot} + "
-                f"0x{imported.offset:x}"
+                f"0x{imported.offset:x}{note}"
             )
 
         for export in image.exports:
-            print(f"  export   {export.name:<16} @ 0x{export.offset:x}")
+            note = "  shared: runs as its caller" if export.shared else ""
+            print(f"  export   {export.name:<16} @ 0x{export.offset:x}{note}")
         print()
 
 
@@ -502,6 +566,19 @@ def main() -> None:
     )
     glue.add_argument("--export", action="append", default=[], help="function to export")
     glue.add_argument(
+        "--share",
+        action="append",
+        default=[],
+        help="function to export as shared code, which runs as its caller",
+    )
+    glue.add_argument(
+        "--trust",
+        type=Path,
+        action="append",
+        default=[],
+        help="image of a reference whose shared code may run as this store path",
+    )
+    glue.add_argument(
         "--syscall",
         action="append",
         default=[],
@@ -526,6 +603,13 @@ def main() -> None:
 
     audit = commands.add_parser("audit", help="print what images reference and import")
     audit.add_argument("--json", action="store_true", help="print JSON instead of text")
+    audit.add_argument(
+        "--ref",
+        type=Path,
+        action="append",
+        default=[],
+        help="image to look imports up in, without printing the image",
+    )
     audit.add_argument("images", type=Path, nargs="+")
     audit.set_defaults(run=command_audit)
 
