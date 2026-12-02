@@ -12,6 +12,25 @@
 
 #include <xnix/image.h>
 
+/*
+ * A build with XNIX_LEGACY links every library into one store path,
+ * the way a process is one address space today. No call crosses a
+ * boundary there, so there is nothing to lend to.
+ */
+#ifdef XNIX_LEGACY
+
+static inline void xlend(const void *base, unsigned long len) {
+  (void)base;
+  (void)len;
+}
+
+static inline void xlendw(void *base, unsigned long len) {
+  (void)base;
+  (void)len;
+}
+
+#else
+
 /* Lend len bytes at base to the next callee, read-only, until the callee returns. */
 static inline void xlend(const void *base, unsigned long len) {
   __asm__ volatile(".option push\n.option arch, +xnix\nxlend %0, %1\n.option pop"
@@ -26,5 +45,7 @@ static inline void xlendw(void *base, unsigned long len) {
                    : "r"(base), "r"(len)
                    : "memory");
 }
+
+#endif
 
 #endif
