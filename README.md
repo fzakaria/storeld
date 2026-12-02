@@ -72,14 +72,14 @@ the call it was made in:
 
 ```
 xnix: DENIED load from 0x80200000
-      by    /nix/store/agl6aasyq9wi4sxyy9gspc8qqawwk63s-xz-5.6.1
-      owner /nix/store/52g3szd7dw47syryl9jlhsw6r7xr6g92-openssh-9.7p1
-      then  call unwound, error returned to /nix/store/qs4w7qzm3519zyl1n55yfrbwiazjy981-systemd-255
+      by    /nix/store/wmmmnlc1lrg9wvsscy7iamw8h512d415-xz-5.6.1
+      owner /nix/store/skh9dfiyv7cp9dw38vdxjd5lwa3gj8hn-openssh-9.7p1
+      then  call unwound, error returned to /nix/store/484317da1ck5d0sqfynz60adsa5az44i-systemd-255
 systemd: liblzma failed, sending without a checksum
 systemd: READY=1
 ...
 xnix: DENIED ecall
-      by    /nix/store/agl6aasyq9wi4sxyy9gspc8qqawwk63s-xz-5.6.1
+      by    /nix/store/wmmmnlc1lrg9wvsscy7iamw8h512d415-xz-5.6.1
       why   the kernel is not among its references
 ...
 sshd: alice from 198.51.100.7: accepted
