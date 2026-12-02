@@ -17,7 +17,7 @@ let
     {
       id = "demo";
       title = "xz 5.6.1, on Xnix";
-      summary = "The backdoored liblzma, with every library its own store path. The payload gets five calls and tries five things: read sshd's memory, write sshd's stack, jump into sshd's code, call an import it never declared, and make a system call. Each one ends the call it was made in.";
+      summary = "The backdoored liblzma, with every library its own store path. The payload gets seven calls and tries seven things. Five are its own doing: read sshd's memory, write sshd's stack, jump into sshd's code, call an import it never declared, and make a system call. Two go through libc, which it is allowed to call: have memcpy overwrite libc's data, and have write_out print libc's memory.";
     }
     {
       id = "pwned";
@@ -27,7 +27,7 @@ let
     {
       id = "clean";
       title = "xz 5.4.6, on Xnix";
-      summary = "The clean liblzma, with every library its own store path. Nothing is denied. Honest code pays for compartments with one xlend per pointer it passes across a boundary, and nothing else.";
+      summary = "The clean liblzma, with every library its own store path. Nothing is denied. Honest code pays for compartments with one xlend per pointer it passes across a boundary and one xcheck per pointer it is handed.";
     }
     {
       id = "tampered";

@@ -27,7 +27,7 @@
 
     <main id="top">
       <section class="hero">
-        <p class="kicker">rv64im_xnix · a vendor extension · version 0.1</p>
+        <p class="kicker">rv64im_xnix · a vendor extension · version 0.2</p>
         <h1>Your CPU has never heard of <code>/nix/store</code>.</h1>
         <p class="lede">
           Nix knows, for every package, exactly which other packages it can reach. That graph is
@@ -35,8 +35,8 @@
           of permissions, and a writable table of function pointers between every library.
         </p>
         <p class="lede">
-          Xnix is five instructions and a hint that give the graph to the CPU. A store path can call
-          what it references and nothing else. Below, the 2024 xz backdoor runs against it.
+          Xnix is seven instructions and two hints that give the graph to the CPU. A store path can
+          call what it references and nothing else. Below, the 2024 xz backdoor runs against it.
         </p>
         <p class="actions">
           <a class="button" href="#playground">Run the backdoor in this tab</a>
@@ -110,11 +110,11 @@
 
       <section id="instructions" class="prose-section">
         <div class="section-head">
-          <h2>Five instructions and a hint</h2>
+          <h2>Seven instructions and two hints</h2>
           <p>
             The new instructions live in the two major opcodes RISC-V sets aside for vendors,
-            <code>custom-0</code> and <code>custom-1</code>. The landing pad is a HINT, so a core
-            without Xnix executes it as a no-op.
+            <code>custom-0</code> and <code>custom-1</code>. The two landing pads are HINTs, so a
+            core without Xnix executes them as no-ops.
           </p>
         </div>
 
@@ -125,8 +125,9 @@
               Call import <code>n</code> of the running store path. The import table is part of the
               store path's read-only, hashed image, and entry <code>n</code> is a pair: which
               reference, and the offset in it. The CPU pushes the return address and the
-              callee-saved registers onto a stack user mode cannot see, switches to the callee, and
-              jumps. If the target is not an <code>xentry</code>, it traps.
+              callee-saved registers onto a stack user mode cannot see, zeroes those registers and
+              the stack the caller is finished with, switches to the callee, and jumps. If the
+              target is neither an <code>xentry</code> nor an <code>xshare</code>, it traps.
             </p>
           </div>
           <div class="bits" aria-label="Encoding of xcall">
@@ -157,7 +158,7 @@
             <p>
               Return to the store path that called. The CPU pops its own stack: the callee never
               held the return address, so it cannot change it, and the caller's saved registers come
-              back as they were.
+              back as they were. The stack the callee used is zeroed on the way out.
             </p>
           </div>
           <div class="bits" aria-label="Encoding of xret">
@@ -191,15 +192,56 @@
 
         <div class="insn">
           <div class="insn-text">
+            <h3><code>xcheck rs1, rs2</code> and <code>xcheckw rs1, rs2</code></h3>
+            <p>
+              Stop the call unless the caller lent <code>rs2</code> bytes at <code>rs1</code>. A
+              pointer argument is a number the caller chose, and the caller may have aimed it at the
+              callee's own data. A callee checks a pointer before using it, the way a kernel checks
+              every pointer a system call hands it.
+            </p>
+          </div>
+          <div class="bits" aria-label="Encoding of xcheck and xcheckw">
+            <span style="--span: 7" data-range="31‥25">000000w</span>
+            <span style="--span: 5" data-range="24‥20">rs2</span>
+            <span style="--span: 5" data-range="19‥15">rs1</span>
+            <span style="--span: 3" data-range="14‥12">010</span>
+            <span style="--span: 5" data-range="11‥7">00000</span>
+            <span style="--span: 7" data-range="6‥0">0101011</span>
+          </div>
+        </div>
+
+        <div class="insn">
+          <div class="insn-text">
             <h3><code>xentry</code></h3>
             <p>
-              The only instruction an <code>xcall</code> may land on. A store path decides what
-              others can call by where it puts these. The encoding is
-              <code>slti x0, x0, 0x649</code>, one of the HINTs RISC-V designates for custom use.
+              One of the two instructions an <code>xcall</code> may land on. The code behind it runs
+              as its own store path, with its own data. A store path decides what others can call by
+              where it puts these. The encoding is <code>slti x0, x0, 0x649</code>, one of the HINTs
+              RISC-V designates for custom use.
             </p>
           </div>
           <div class="bits" aria-label="Encoding of xentry">
             <span style="--span: 12" data-range="31‥20">0x649</span>
+            <span style="--span: 5" data-range="19‥15">00000</span>
+            <span style="--span: 3" data-range="14‥12">010</span>
+            <span style="--span: 5" data-range="11‥7">00000</span>
+            <span style="--span: 7" data-range="6‥0">0010011</span>
+          </div>
+        </div>
+
+        <div class="insn">
+          <div class="insn-text">
+            <h3><code>xshare</code></h3>
+            <p>
+              The other landing pad, for code that keeps no state: <code>memcpy</code>,
+              <code>strlen</code>. The code behind it runs as whoever called it, with the caller's
+              memory and none of its own store path's data, so it cannot be aimed at anything the
+              caller could not already touch. It cannot make an <code>xcall</code>. The encoding is
+              <code>slti x0, x0, 0x64a</code>.
+            </p>
+          </div>
+          <div class="bits" aria-label="Encoding of xshare">
+            <span style="--span: 12" data-range="31‥20">0x64a</span>
             <span style="--span: 5" data-range="19‥15">00000</span>
             <span style="--span: 3" data-range="14‥12">010</span>
             <span style="--span: 5" data-range="11‥7">00000</span>

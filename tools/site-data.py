@@ -31,9 +31,15 @@ INSN_LINE = re.compile(r"^\s*(?P<addr>[0-9a-f]+):\s+(?P<bytes>[0-9a-f]{8})\s+(?P
 HEADER_SECTION = ".xnix.header"
 
 
-def audit(image: str) -> dict:
+def audit(image: str, others: list[str]) -> dict:
+    """What xnix-ld says about image.
+
+    Whether an import is shared code is written in the image the import
+    comes from, so xnix-ld is given the scenario's other images to look in.
+    """
+    refs = [flag for other in others for flag in ("--ref", other)]
     output = subprocess.run(
-        [XNIX_LD, "audit", "--json", image], check=True, capture_output=True, text=True
+        [XNIX_LD, "audit", "--json", *refs, image], check=True, capture_output=True, text=True
     ).stdout
     return json.loads(output)[0]
 
@@ -75,8 +81,8 @@ def disassemble(elf: str) -> list[dict]:
     return instructions
 
 
-def store_path(entry: dict) -> dict:
-    data = audit(entry["image"])
+def store_path(entry: dict, images: list[str]) -> dict:
+    data = audit(entry["image"], images)
     data["sources"] = [
         {"name": Path(path).name.split("-", 1)[-1], "text": Path(path).read_text()}
         for path in entry["sources"]
@@ -91,7 +97,9 @@ def main() -> None:
     manifest = json.loads(Path(manifest_path).read_text())
 
     for scenario in manifest["scenarios"]:
-        scenario["storePaths"] = [store_path(entry) for entry in scenario.pop("storePathInputs")]
+        entries = scenario.pop("storePathInputs")
+        images = [entry["image"] for entry in entries]
+        scenario["storePaths"] = [store_path(entry, images) for entry in entries]
 
     Path(out_path).write_text(json.dumps(manifest))
 

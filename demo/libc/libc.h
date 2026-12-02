@@ -2,9 +2,9 @@
  * A C library of five functions.
  *
  * write_out, run_shell and last_errno cross into libc's store path:
- * only libc references the kernel, and the error is libc's data. puts and system are inline, so they run
- * in the caller: they measure the string with the caller's own
- * authority, lend exactly those bytes, and then cross.
+ * only libc references the kernel, and the error is libc's data. puts and system are inline, so
+ * they run in the caller: they measure the string with the caller's own authority, lend exactly
+ * those bytes, and then cross.
  *
  * memcpy is shared code. The instructions are libc's and the memory is
  * the caller's, so a caller lends nothing to use memcpy, and memcpy

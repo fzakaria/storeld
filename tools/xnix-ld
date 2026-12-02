@@ -385,9 +385,7 @@ def command_glue(args: argparse.Namespace) -> None:
         syscalls[symbol] = int(number)
 
     args.output.write_text(
-        glue_assembly(
-            args.name, kind, refs, imports, args.export, args.share, syscalls, args.entry
-        )
+        glue_assembly(args.name, kind, refs, imports, args.export, args.share, syscalls, args.entry)
     )
 
 

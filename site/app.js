@@ -36,7 +36,13 @@ const Insn = Object.freeze({
   XRET: { match: 0x0000002b, mask: 0xffffffff },
   XLEND: { match: 0x0000102b, mask: 0xfe007fff },
   XLENDW: { match: 0x0200102b, mask: 0xfe007fff },
+  XCHECK: { match: 0x0000202b, mask: 0xfe007fff },
+  XCHECKW: { match: 0x0200202b, mask: 0xfe007fff },
 });
+
+// mcause of a trap on an instruction the core does not know, which is
+// how every Xnix instruction reaches the monitor. See monitor/riscv.h.
+const CAUSE_ILLEGAL_INSTRUCTION = 2;
 const IMPORT_SHIFT = 12;
 const RS1_SHIFT = 15;
 const RS2_SHIFT = 20;
@@ -46,7 +52,20 @@ const REG_RA = 1;
 const INSN_SIZE = 4;
 
 // The mnemonics the extension adds, for colouring the disassembly.
-const XNIX_MNEMONICS = new Set(["xcall", "xtail", "xret", "xlend", "xlendw", "xentry"]);
+const XNIX_MNEMONICS = new Set([
+  "xcall",
+  "xtail",
+  "xret",
+  "xlend",
+  "xlendw",
+  "xcheck",
+  "xcheckw",
+  "xentry",
+  "xshare",
+]);
+
+// Crossings that are part of the call around them, and not worth a stop of their own.
+const FOLDED_KINDS = new Set(["lend", "check", "syscall", "unshare"]);
 
 // Pacing of an animated run, in milliseconds per crossing.
 const STEP_MS = 80;
@@ -178,6 +197,8 @@ class Session {
     this.scenario = scenario;
     this.console = "";
     this.stack = [];
+    // The store path whose shared code the top of the stack is running, if any.
+    this.shared = null;
     this.finished = false;
     this.pendingTrap = null;
     this.bases = new Map();
@@ -255,7 +276,12 @@ class Session {
 
       const trap = this.pendingTrap;
       this.pendingTrap = null;
-      return this.classify(trap, report);
+
+      // Not every trap is a crossing: a stack that grew is nobody's business.
+      const event = this.classify(trap, report);
+      if (event !== null) {
+        return event;
+      }
     }
     return null;
   }
@@ -264,10 +290,17 @@ class Session {
   // store path traps at its target, so the trapping pc belongs to the
   // victim. The store path to blame is the one that was running, and the
   // instruction is the jump, which is the one before the return address.
+  //
+  // Shared code is the exception: its instructions belong to another
+  // store path, and the store path that called it is still the one running.
   blame(trap) {
     const running = this.stack.at(-1);
-    if (this.owner(trap.pc) === running) {
+    const image = this.owner(trap.pc);
+    if (image === running) {
       return { from: running, pc: trap.pc };
+    }
+    if (this.shared !== null && image === this.shared) {
+      return { from: running, image, pc: trap.pc };
     }
     const jump = trap.ra - INSN_SIZE;
     return { from: running, pc: this.owner(jump) === running ? jump : undefined };
@@ -275,21 +308,42 @@ class Session {
 
   // What a trap out of user mode and the return from it amounted to.
   classify(trap, resume) {
-    const { from, pc } = this.blame(trap);
+    // image is the store path the instruction is in, when that is not from.
+    const { from, image, pc } = this.blame(trap);
     const to = this.owner(resume.resumePc);
     const said = this.console.slice(trap.consoleMark);
-    const base = { from, pc, depth: this.stack.length };
+    const base = { from, image, pc, depth: this.stack.length };
+    const isCheck = matches(trap.insn, Insn.XCHECK) || matches(trap.insn, Insn.XCHECKW);
 
     // The monitor says so when it refuses something.
     if (said.includes("xnix: DENIED")) {
-      this.stack.pop();
-      return {
+      const denied = {
         ...base,
         kind: "denied",
         to,
         what: said.match(/xnix: DENIED (.*)/)[1],
         victim: this.owner(trap.tval),
       };
+
+      // A pointer that was not lent is the doing of whoever passed the
+      // pointer: the caller of the store path that checked.
+      if (isCheck && this.stack.length > 1) {
+        denied.from = this.stack.at(-2);
+        denied.image = from;
+      }
+
+      // A shared call ends without anyone leaving the stack.
+      if (this.shared !== null) {
+        this.shared = null;
+      } else {
+        this.stack.pop();
+      }
+      return denied;
+    }
+
+    // A trap that is not an Xnix instruction, and was not refused, is the stack growing.
+    if (trap.cause !== CAUSE_ILLEGAL_INSTRUCTION) {
+      return null;
     }
 
     if (matches(trap.insn, Insn.XCALL) || matches(trap.insn, Insn.XTAIL)) {
@@ -302,13 +356,29 @@ class Session {
         return { ...base, kind: "syscall", to: callee, symbol: imported.name, said };
       }
 
+      // Shared code runs as its caller, so nobody new is running.
+      if (imported.shared) {
+        this.shared = callee;
+        return { ...base, kind: "share", to: callee, symbol: imported.name, index };
+      }
+
       this.stack.push(callee);
       return { ...base, kind: "call", to: callee, symbol: imported.name, index };
     }
 
     if (matches(trap.insn, Insn.XRET)) {
+      if (this.shared !== null) {
+        const lender = this.shared;
+        this.shared = null;
+        return { ...base, kind: "unshare", to: from, lender };
+      }
       this.stack.pop();
       return { ...base, kind: "return", to };
+    }
+
+    if (isCheck) {
+      const writable = matches(trap.insn, Insn.XCHECKW);
+      return { ...base, kind: "check", to: from, addr: trap.rs1, length: trap.rs2, writable };
     }
 
     const writable = matches(trap.insn, Insn.XLENDW);
@@ -326,12 +396,13 @@ class Session {
       return { kind: "refused", depth: 0, broken: culprit ? culprit[1] : null };
     }
 
-    const { from, pc } = this.blame(trap);
+    const { from, image, pc } = this.blame(trap);
     const said = this.console.slice(trap.consoleMark);
     if (said.includes("xnix: DENIED")) {
       return {
         kind: "denied",
         from,
+        image,
         pc,
         depth: this.stack.length,
         to: null,
@@ -621,6 +692,12 @@ class CodeView {
       }
       case "xentry":
         return "other store paths may land here";
+      case "xshare":
+        return "other store paths may run this as themselves";
+      case "xcheck":
+        return "stop unless the caller lent this";
+      case "xcheckw":
+        return "stop unless the caller lent this, writable";
       case "xret":
         return "back to the caller";
       case "xlend":
@@ -710,19 +787,20 @@ class CodeView {
       String(slot),
       `${ref.sha256.slice(0, HASH_PREFIX)} ${shortName(ref.path)}`,
     ]);
+    const shared = (item) => (item.shared ? " (shared)" : "");
     const imports = path.imports.map((imported, index) => [
       String(index),
-      `${imported.name} = slot ${imported.slot} + ${hex(imported.offset, 1)}`,
+      `${imported.name} = slot ${imported.slot} + ${hex(imported.offset, 1)}${shared(imported)}`,
     ]);
     const exports = path.exports.map((exported) => [
       "",
-      `${exported.name} @ ${hex(exported.offset, 1)}`,
+      `${exported.name} @ ${hex(exported.offset, 1)}${shared(exported)}`,
     ]);
 
     this.tables.replaceChildren(
       column("References (slots)", refs, "references nothing"),
       column("Imports (xcall operands)", imports, "imports nothing"),
-      column("Exports (xentry)", exports, "exports nothing"),
+      column("Exports (xentry, xshare)", exports, "exports nothing"),
     );
   }
 
@@ -735,8 +813,10 @@ class CodeView {
       return;
     }
 
-    this.show(event.from);
-    const offset = session.offsetOf(event.from, event.pc);
+    // The instruction is in the running store path, unless the code was shared.
+    const where = event.image ?? event.from;
+    this.show(where);
+    const offset = session.offsetOf(where, event.pc);
     const row = this.asm.querySelector(`.row[data-addr="${offset}"]`);
     if (!row) {
       return;
@@ -794,6 +874,22 @@ function describe(event) {
       return { glyph: "→", text: `${indent}${from} calls ${event.symbol} in ${to}` };
     case "return":
       return { glyph: "←", text: `${indent}back in ${to}`, className: "muted" };
+    case "share":
+      return { glyph: "↻", text: `${indent}${from} runs ${event.symbol} from ${to}, as itself` };
+    case "unshare":
+      return {
+        glyph: "←",
+        text: `${indent}${from} is done with code from ${shortName(event.lender.path)}`,
+        className: "muted",
+      };
+    case "check": {
+      const mode = event.writable ? "writable" : "read-only";
+      return {
+        glyph: "·",
+        text: `${indent}${from} checks ${event.length} bytes were lent, ${mode}`,
+        className: "muted",
+      };
+    }
     case "syscall": {
       const dangerous = event.symbol === "sys_exec";
       return {
@@ -914,8 +1010,8 @@ class Playground {
       }
       this.record(event);
 
-      // Lends and system calls are part of the call around them.
-      if (event.kind !== "lend" && event.kind !== "syscall") {
+      // Lends, checks and system calls are part of the call around them.
+      if (!FOLDED_KINDS.has(event.kind)) {
         return event;
       }
     }
@@ -947,7 +1043,7 @@ class Playground {
     const stack = this.session.stack.filter(Boolean);
     this.graph.setStack(this.session.finished ? [] : stack);
 
-    if (event.kind === "call" || event.kind === "return") {
+    if (event.kind === "call" || event.kind === "return" || event.kind === "share") {
       this.graph.flash(event.from, event.to);
     }
     if (event.kind === "denied") {
@@ -964,6 +1060,9 @@ class Playground {
         const name = shortName(path.path);
         this.stackLine.append(index === stack.length - 1 ? element("b", "", name) : `${name} › `);
       });
+      if (this.session.shared !== null) {
+        this.stackLine.append(`, running code shared by ${shortName(this.session.shared.path)}`);
+      }
     }
 
     renderConsole(this.consoleNode, this.session.console);
