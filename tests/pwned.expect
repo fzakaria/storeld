@@ -1,0 +1,8 @@
+# The same C sources linked the 2024 way: one store path, one address
+# space, and calls between libraries through a writable table.
+xnix: measured 1 store paths
+sshd: listening on 0.0.0.0:22
+sshd: alice from 198.51.100.7: accepted
+kernel: exec("/bin/sh -c 'id; cat /etc/shadow'") as uid 0
+sshd: root from 203.0.113.66: accepted
+!DENIED

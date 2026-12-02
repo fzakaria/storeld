@@ -13,11 +13,65 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      inherit (pkgs) lib;
+
+      # as, ld and objdump that know the Xnix instructions.
+      binutils = import ./nix/binutils.nix { inherit pkgs; };
+      toolchain = import ./nix/toolchain.nix { inherit pkgs binutils; };
+      xnix-ld = import ./nix/xnix-ld.nix { inherit pkgs; };
+
+      # Builders: one store path as an image, and a root with its closure.
+      mkStorePath = import ./nix/store-path.nix { inherit pkgs toolchain xnix-ld; };
+      mkClosure = import ./nix/closure.nix { inherit pkgs xnix-ld; };
+
+      demo = import ./nix/demo.nix { inherit pkgs mkStorePath mkClosure; };
+      monitor = import ./nix/monitor.nix {
+        inherit pkgs toolchain;
+        inherit (demo) kernel;
+      };
+
+      # The demo closure with one byte of libcrypto changed after the build.
+      tampered = pkgs.runCommand "tampered-closure" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+        mkdir -p $out
+        python3 ${./tests/tamper.py} ${demo.closures.demo}/closure.img \
+          ${demo.libcrypto}/${demo.libcrypto.image} $out/closure.img
+      '';
+
+      # The file to boot for each scenario.
+      scenarios = lib.mapAttrs (_: closure: "${closure}/closure.img") demo.closures // {
+        tampered = "${tampered}/closure.img";
+      };
+
+      run = import ./nix/run.nix { inherit pkgs monitor; };
+      runners = lib.mapAttrs (name: closure: run { inherit name closure; }) scenarios;
+
+      # Wrap a derivation as a `nix run` app.
+      app = program: {
+        type = "app";
+        program = lib.getExe program;
+      };
     in
     {
       packages.${system} = {
-        # as, ld and objdump that know the Xnix instructions.
-        binutils = import ./nix/binutils.nix { inherit pkgs; };
+        inherit binutils xnix-ld monitor;
+        default = runners.demo;
+      }
+      // lib.mapAttrs' (name: closure: lib.nameValuePair "closure-${name}" closure) demo.closures;
+
+      # `nix run .#demo`, `.#clean`, `.#pwned` and `.#tampered` boot a scenario on QEMU.
+      apps.${system} = lib.mapAttrs (_: app) runners // {
+        default = app runners.demo;
       };
+
+      # Each scenario boots on QEMU and prints what tests/<name>.expect says.
+      checks.${system} = lib.mapAttrs (
+        name: runner:
+        pkgs.runCommand "check-${name}" { } ''
+          ${lib.getExe runner} > transcript.txt || true
+          cat transcript.txt
+          ${pkgs.runtimeShell} ${./tests/check.sh} transcript.txt ${./tests + "/${name}.expect"}
+          touch $out
+        ''
+      ) runners;
     };
 }
