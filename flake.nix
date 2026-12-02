@@ -52,6 +52,9 @@
       run = import ./nix/run.nix { inherit pkgs monitor; };
       runners = lib.mapAttrs (name: closure: run { inherit name closure; }) scenarios;
 
+      # The farm example as an ordinary RISC-V Linux executable and shared library.
+      traditional = import ./nix/traditional.nix { inherit pkgs toolchain; };
+
       # A second, much smaller machine than QEMU, which also runs in a browser.
       emu = import ./nix/emu.nix { inherit pkgs; };
 
@@ -93,11 +96,14 @@
           ;
         emu = emu.native;
         emu-wasm = emu.wasm;
+        farm-elf = traditional.farm;
+        cow-elf = traditional.cow;
+
         default = runners.demo;
       }
       // lib.mapAttrs' (name: closure: lib.nameValuePair "closure-${name}" closure) demo.closures;
 
-      # `nix run .#demo`, `.#clean`, `.#pwned`, `.#tampered` and `.#probe` boot a scenario on QEMU.
+      # `nix run .#demo`, `.#clean`, `.#pwned`, `.#farm`, `.#tampered` and `.#probe` boot a scenario on QEMU.
       apps.${system} = lib.mapAttrs (_: app) runners // {
         default = app runners.demo;
 

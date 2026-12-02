@@ -86,6 +86,22 @@ let
       entry = "main";
     };
 
+  # The smallest closure there could be: a program and one library.
+  cow = mkStorePath {
+    name = "cow-1.0";
+    srcs = [ ../demo/farm/cow.c ];
+    references = [ libc ];
+    exports = [ "moo" ];
+    headers = [ ../demo/farm/cow.h ];
+  };
+  farm = mkStorePath {
+    name = "farm-1.0";
+    srcs = [ ../demo/farm/farm.c ];
+    references = [ cow ];
+    exports = [ "main" ];
+    entry = "main";
+  };
+
   lzmaClean = mkLzma {
     version = "5.4.6";
     payload = ../demo/liblzma/payload.c;
@@ -138,5 +154,8 @@ in
     clean = mkClosure (mkSshd lzmaClean);
     # The backdoored liblzma, everything in one store path.
     pwned = mkClosure legacy;
+    # A program that calls one function in one library.
+    farm = mkClosure farm;
+
   };
 }
