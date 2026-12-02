@@ -79,6 +79,40 @@ This is the import-by-ordinal of Windows DLLs, and close to Windows'
 the file and check a timestamp at load to see if it went stale. A hash
 cannot go stale.
 
+### A reference is the hash of an image, not of a store path
+
+Two hashes describe the libcrypto that sshd uses, and Xnix checks one of
+them.
+
+The first is the hash in the store path,
+`/nix/store/<hash>-openssl-3.3.0`. Nixpkgs is input-addressed, so that
+hash is computed from the recipe before anything is built. It says what was asked for and nothing about the bytes
+that came out. Xnix never checks it.
+
+The second is the SHA-256 of the image file. `xnix-ld` computes it from
+the libcrypto image that sshd is linked against and writes it into sshd's
+header, and the monitor computes it again from the bytes it loads. A slot
+resolves only if the two agree. The store path is in the header as well,
+next to the hash, so that Nix's reference scanner finds it and a person
+can read it.
+
+The image hash is the one an offset can be trusted against. An import's
+offset is right for one arrangement of bytes, so a callee with other bytes
+has to be refused whether or not anybody tampered with it.
+
+The consequence is that Xnix is stricter than the store it is built on.
+Two builders can run one recipe and get different bytes. Nix gives both
+results the same store path. Xnix gives them different identities, and an
+sshd linked against one refuses the other. A closure therefore has to come
+from one builder, or from builds that reproduce bit for bit, or from
+[content-addressed derivations][ca], where the store path is itself
+derived from the output and the mismatch cannot be expressed.
+
+Content addressing would bring the two hashes into agreement, not make
+them equal. Nix hashes the serialisation of a whole output, with the
+output's references to itself masked. Xnix hashes one file. They would
+identify the same thing, and the header would still carry both.
+
 ### Exports are marked in the code
 
 An import's offset has to land on an `xentry`. The alternative was an
@@ -117,9 +151,103 @@ Lends are a stand-in. A range per pointer argument works for buffers and
 strings. It does not work for a struct that contains pointers to other
 structs, and it puts a cap on the number of pointers per call. The real
 answer to "this pointer carries the right to use what it points at" is a
-capability, and [CHERI][cheri-compartment] is a capability architecture
-for RISC-V that exists. On a CHERI core `xlend` would disappear and the
-rest of Xnix would stay. See [prior art](#prior-art).
+capability. The next section is about the architecture that has them.
+
+### Xnix is not built on CHERI, and a real one would be
+
+[CHERI][cheri] is a capability architecture from the University of
+Cambridge and SRI International, begun in 2010. It has been implemented
+on MIPS, on Arm in the Morello boards, and on RISC-V, where it is being
+standardised as [RVY][rvy]. In December 2026 that specification is frozen
+and not ratified.
+
+On a CHERI core a pointer is 128 bits: an address, bounds, and
+permissions. Each one has a tag bit kept outside addressable memory, and
+the core clears the tag when the pointer's bytes are written as ordinary
+data. Code can narrow the bounds of a pointer it holds. It cannot widen
+them, and it cannot make a pointer out of an integer.
+
+CHERI and Xnix answer different questions. CHERI says how the right to
+touch memory is carried: in the pointer. Xnix says where the boundaries
+between compartments are and which calls may cross them: where Nix put
+them. [Compartments on CHERI][cheri-compartment] still need somebody to
+supply that second answer, and the systems under [prior art](#prior-art)
+take it from the dynamic linker or from a firmware build.
+
+On RVY, passing a pointer would be the lend. `xlend`, `xlendw`, the limit
+on lends per call and the pending-lend state would go. The import table,
+`xentry`, the trusted stack and the kernel as a store path would stay.
+
+The prototype does not do that, for two reasons. The claim it exists to
+test is that a package manager's graph can be the source of the
+boundaries, and that claim does not depend on how memory rights are
+represented. And the test is cheap as it stands: one assembler patch,
+stock QEMU, and an interpreter small enough to ship in a web page. A
+CHERI version needs a CHERI compiler and emulator, pointers of 16 bytes,
+and a new ABI for every package in a closure.
+
+The range rule that stands in for capabilities has holes that CHERI does
+not have. The next section lists them.
+
+There is one place where Xnix may give something back. A tag is not part
+of a file, so a CHERI program cannot be stored with its pointers already
+made. Its loader derives every pointer the program was linked with before
+`main` runs, which is the startup work that stable linking set out to
+remove. An import table of slots and offsets that the core resolves when a
+call is made needs none of that for calls between store paths. This is an
+argument, not a measurement, and I have not checked whether the CHERI
+literature already makes it.
+
+### What the rules guarantee, and what they leave to the callee
+
+The rules are about what a store path does itself. A store path transfers
+control only to the exports of its references and back to its caller. It
+makes a system call only if it references the kernel. It reads and writes
+its own image, the stack window and what it was lent. Those hold whatever
+code is in the store path, and they are what stops the five attempts in
+the demo.
+
+The rules say nothing about what a store path does because another one
+asked. There are three ways that goes wrong, and all three are open in
+version 0.1.
+
+A caller can aim a callee at the callee's own data. Give libc an exported
+`memcpy`. liblzma calls it with a destination inside libc's writable
+data, and libc does the store, because libc may write there. libc
+references the kernel, so a store path that can corrupt libc has a route
+to a system call it was never given. The demo's libc has a mild case
+already: `write_out` passes its argument to the kernel, the kernel checks
+the buffer against the current image, which is libc, and so `write_out`
+called with an address inside libc prints libc's memory.
+
+A callee can aim its caller at the caller's own data, by returning an
+address inside the caller and waiting for the caller to store through it.
+
+A callee can read what earlier code left on the stack. Everything below
+the caller's `sp` is in the window, and nothing zeroes it between calls.
+
+This is the guarantee a process or a kernel gets from an MMU, and it comes
+with the same duty. A kernel checks every pointer a system call hands it.
+A library was written to trust its caller, and porting one to Xnix means
+finding the exports where that trust is misplaced. On CHERI the first two
+cases fault without any porting, because a pointer made by liblzma cannot
+carry the right to write libc's data.
+
+Three additions would close the cases without capabilities. None is
+implemented.
+
+- Zero the stack a callee used when `xret` runs, and the part of the
+  window the caller itself used when `xcall` runs. CHERIoT's switcher does
+  this with a register that tracks how deep the stack went.
+- Let an import ask for the callee's code to run as the caller: the
+  caller's memory rights, the callee's read-only bytes, no access to the
+  callee's writable data, and no `xcall`. `memcpy`, `strlen` and the rest
+  of the code that keeps no state would be imported that way and could not
+  be aimed at anything the caller cannot already touch. CHERIoT calls
+  these shared libraries and tells them apart from compartments.
+- Give a callee that does keep state an instruction that tests whether a
+  range was lent for the current call, and have the kernel test a buffer
+  against the lends, not against everything the current image may touch.
 
 ### The kernel is a store path
 
@@ -272,6 +400,10 @@ part. Nix decided already, for every package, for a different reason.
 
 **Pointers inside lent data.** See the choice above. Needs capabilities.
 
+**Acting for another store path.** Pointer arguments aimed at the callee,
+returned pointers aimed at the caller, and stale data on the stack. See
+[what the rules guarantee](#what-the-rules-guarantee-and-what-they-leave-to-the-callee).
+
 **Callbacks.** `qsort` calls back into its caller, which is a call against
 the direction of the reference. A caller needs to be able to lend an entry
 point for the length of a call, the way it lends memory.
@@ -292,9 +424,9 @@ among the caller's references can simply fail to open.
 **Everything a real ABI has.** Threads, signals, `setjmp`, C++ exceptions
 that unwind across a store path boundary.
 
-**Input-addressed store paths.** A reference in Xnix is the hash of an
-image. A Nix store path name is usually the hash of the build recipe. With
-[content-addressed derivations][ca] the two would be the same thing.
+**Input-addressed store paths.** A closure assembled from more than one
+builder can be refused though nothing is wrong with it. See [the choice
+above](#a-reference-is-the-hash-of-an-image-not-of-a-store-path).
 
 **Paging.** The prototype measures whole images on a machine without
 virtual memory. A real kernel would map pages on demand and needs a hash
@@ -308,6 +440,8 @@ tree per image to check them as they arrive.
 [zicfilp]: https://docs.riscv.org/reference/isa/v20260120/unpriv/unpriv-cfi.html
 [cheriot-book]: https://cheriot.org/book/concepts.html
 [cheriot-audit]: https://cheriot.org/book/audit.html
+[cheri]: https://www.cl.cam.ac.uk/research/security/ctsrd/cheri/
+[rvy]: https://github.com/riscv/riscv-cheri
 [cheri-compartment]: https://www.cl.cam.ac.uk/research/security/ctsrd/pdfs/201505-oakland2015-cheri-compartmentalization.pdf
 [pinsyscalls]: https://man.openbsd.org/pinsyscalls.2
 [donky]: https://www.usenix.org/conference/usenixsecurity20/presentation/schrammel
