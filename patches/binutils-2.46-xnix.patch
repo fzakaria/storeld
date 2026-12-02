@@ -5,7 +5,7 @@ diff -ru a/bfd/elfxx-riscv.c b/bfd/elfxx-riscv.c
    {"xmipscmov",		ISA_SPEC_CLASS_DRAFT,	1, 0, 0 },
    {"xmipsexectl",	ISA_SPEC_CLASS_DRAFT,	1, 0, 0 },
    {"xmipslsp",		ISA_SPEC_CLASS_DRAFT,	1, 0, 0 },
-+  {"xnix",		ISA_SPEC_CLASS_DRAFT,	0, 1, 0 },
++  {"xnix",		ISA_SPEC_CLASS_DRAFT,	0, 2, 0 },
    {NULL, 0, 0, 0, 0}
  };
  
@@ -41,7 +41,7 @@ diff -ru a/include/opcode/riscv.h b/include/opcode/riscv.h
 diff -ru a/include/opcode/riscv-opc.h b/include/opcode/riscv-opc.h
 --- a/include/opcode/riscv-opc.h	2026-12-01 21:29:40.503684823 -0800
 +++ b/include/opcode/riscv-opc.h	2026-12-01 21:30:14.479225596 -0800
-@@ -3848,6 +3848,19 @@
+@@ -3848,6 +3848,25 @@
  #define MASK_MIPS_EHB  0xffffffff
  #define MATCH_MIPS_IHB 0x00101013
  #define MASK_MIPS_IHB  0xffffffff
@@ -56,12 +56,18 @@ diff -ru a/include/opcode/riscv-opc.h b/include/opcode/riscv-opc.h
 +#define MASK_XLEND 0xfe007fff
 +#define MATCH_XLENDW 0x0200102b
 +#define MASK_XLENDW 0xfe007fff
++#define MATCH_XCHECK 0x0000202b
++#define MASK_XCHECK 0xfe007fff
++#define MATCH_XCHECKW 0x0200202b
++#define MASK_XCHECKW 0xfe007fff
 +#define MATCH_XENTRY 0x64902013
 +#define MASK_XENTRY 0xffffffff
++#define MATCH_XSHARE 0x64a02013
++#define MASK_XSHARE 0xffffffff
  #define MATCH_MIPS_PAUSE 0x00501013
  #define MASK_MIPS_PAUSE  0xffffffff
  #define MATCH_MIPS_PREF 0x0000000b
-@@ -5021,6 +5034,12 @@
+@@ -5021,6 +5040,15 @@
  DECLARE_INSN(mips_ehb, MATCH_MIPS_EHB, MASK_MIPS_EHB)
  DECLARE_INSN(mips_ihb, MATCH_MIPS_IHB, MASK_MIPS_IHB)
  DECLARE_INSN(mips_pause, MATCH_MIPS_PAUSE, MASK_MIPS_PAUSE)
@@ -70,22 +76,26 @@ diff -ru a/include/opcode/riscv-opc.h b/include/opcode/riscv-opc.h
 +DECLARE_INSN(xret, MATCH_XRET, MASK_XRET)
 +DECLARE_INSN(xlend, MATCH_XLEND, MASK_XLEND)
 +DECLARE_INSN(xlendw, MATCH_XLENDW, MASK_XLENDW)
++DECLARE_INSN(xcheck, MATCH_XCHECK, MASK_XCHECK)
++DECLARE_INSN(xcheckw, MATCH_XCHECKW, MASK_XCHECKW)
 +DECLARE_INSN(xentry, MATCH_XENTRY, MASK_XENTRY)
++DECLARE_INSN(xshare, MATCH_XSHARE, MASK_XSHARE)
  DECLARE_INSN(mips_pref, MATCH_MIPS_PREF, MASK_MIPS_PREF)
  #endif /* DECLARE_INSN */
  #ifdef DECLARE_CSR
 diff -ru a/opcodes/riscv-opc.c b/opcodes/riscv-opc.c
 --- a/opcodes/riscv-opc.c	2026-12-01 21:29:40.503914644 -0800
 +++ b/opcodes/riscv-opc.c	2026-12-01 21:32:26.713233761 -0800
-@@ -617,6 +617,7 @@
+@@ -617,6 +617,8 @@
  {"snez",        0, INSN_CLASS_I, "d,t",       MATCH_SLTU, MASK_SLTU|MASK_RS1, match_opcode, INSN_ALIAS },
  {"sltz",        0, INSN_CLASS_I, "d,s",       MATCH_SLT, MASK_SLT|MASK_RS2, match_opcode, INSN_ALIAS },
  {"sgtz",        0, INSN_CLASS_I, "d,t",       MATCH_SLT, MASK_SLT|MASK_RS1, match_opcode, INSN_ALIAS },
 +{"xentry",      0, INSN_CLASS_XNIX, "",       MATCH_XENTRY, MASK_XENTRY, match_opcode, INSN_ALIAS },
++{"xshare",      0, INSN_CLASS_XNIX, "",       MATCH_XSHARE, MASK_XSHARE, match_opcode, INSN_ALIAS },
  {"slti",        0, INSN_CLASS_I, "d,s,j",     MATCH_SLTI, MASK_SLTI, match_opcode, 0 },
  {"slt",         0, INSN_CLASS_I, "d,s,t",     MATCH_SLT, MASK_SLT, match_opcode, 0 },
  {"slt",         0, INSN_CLASS_I, "d,s,j",     MATCH_SLTI, MASK_SLTI, match_opcode, INSN_ALIAS },
-@@ -3579,6 +3580,16 @@
+@@ -3579,6 +3581,18 @@
  {"mips.sdp", 0, INSN_CLASS_XMIPSLSP, "t,r,Xm^(s)", MATCH_MIPS_SDP, MASK_MIPS_SDP, match_opcode, 0 },
  {"mips.swp", 0, INSN_CLASS_XMIPSLSP, "t,r,Xm&(s)", MATCH_MIPS_SWP, MASK_MIPS_SWP, match_opcode, 0 },
  
@@ -98,6 +108,8 @@ diff -ru a/opcodes/riscv-opc.c b/opcodes/riscv-opc.c
 +{"xret",   0, INSN_CLASS_XNIX, "",        MATCH_XRET, MASK_XRET, match_opcode, 0 },
 +{"xlend",  0, INSN_CLASS_XNIX, "s,t",     MATCH_XLEND, MASK_XLEND, match_opcode, 0 },
 +{"xlendw", 0, INSN_CLASS_XNIX, "s,t",     MATCH_XLENDW, MASK_XLENDW, match_opcode, 0 },
++{"xcheck", 0, INSN_CLASS_XNIX, "s,t",     MATCH_XCHECK, MASK_XCHECK, match_opcode, 0 },
++{"xcheckw", 0, INSN_CLASS_XNIX, "s,t",    MATCH_XCHECKW, MASK_XCHECKW, match_opcode, 0 },
 +
  /* Terminate the list.  */
  {0, 0, INSN_CLASS_NONE, 0, 0, 0, 0, 0}

@@ -30,16 +30,31 @@
 #define XNIX_MATCH_XLENDW 0x0200102bu
 #define XNIX_MASK_XLENDW 0xfe007fffu
 
-/* Register fields of the R-type xlend and xlendw. */
+/* xcheck rs1, rs2: fault unless rs2 bytes at rs1 were lent for the current call. */
+#define XNIX_MATCH_XCHECK 0x0000202bu
+#define XNIX_MASK_XCHECK 0xfe007fffu
+
+/* xcheckw rs1, rs2: fault unless rs2 bytes at rs1 were lent writable for the current call. */
+#define XNIX_MATCH_XCHECKW 0x0200202bu
+#define XNIX_MASK_XCHECKW 0xfe007fffu
+
+/* Register fields of the R-type xlend, xlendw, xcheck and xcheckw. */
 #define XNIX_RS1_SHIFT 15
 #define XNIX_RS2_SHIFT 20
 #define XNIX_REG_MASK 0x1fu
 
 /*
- * xentry: the only instruction an xcall may land on. The encoding is
- * the HINT `slti x0, x0, 0x649`, so a core without Xnix runs an export
- * as a no-op and never traps on one.
+ * xentry and xshare: the two instructions an xcall may land on. The
+ * encodings are the HINTs `slti x0, x0, 0x649` and `slti x0, x0, 0x64a`,
+ * so a core without Xnix runs an export as a no-op and never traps on
+ * one.
+ *
+ * An xcall that lands on xentry enters the callee: the callee's code
+ * runs with the callee's memory. An xcall that lands on xshare does
+ * not: the callee's code runs with the caller's memory, and cannot
+ * touch the callee's own data.
  */
 #define XNIX_MATCH_XENTRY 0x64902013u
+#define XNIX_MATCH_XSHARE 0x64a02013u
 
 #endif
