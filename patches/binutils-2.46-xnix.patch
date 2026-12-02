@@ -1,0 +1,104 @@
+diff -ru a/bfd/elfxx-riscv.c b/bfd/elfxx-riscv.c
+--- a/bfd/elfxx-riscv.c	2026-12-01 21:29:40.503312065 -0800
++++ b/bfd/elfxx-riscv.c	2026-12-01 21:30:14.477878571 -0800
+@@ -1644,6 +1644,7 @@
+   {"xmipscmov",		ISA_SPEC_CLASS_DRAFT,	1, 0, 0 },
+   {"xmipsexectl",	ISA_SPEC_CLASS_DRAFT,	1, 0, 0 },
+   {"xmipslsp",		ISA_SPEC_CLASS_DRAFT,	1, 0, 0 },
++  {"xnix",		ISA_SPEC_CLASS_DRAFT,	0, 1, 0 },
+   {NULL, 0, 0, 0, 0}
+ };
+ 
+@@ -3062,6 +3063,8 @@
+       return riscv_subset_supports (rps, "xmipsexectl");
+     case INSN_CLASS_XMIPSLSP:
+       return riscv_subset_supports (rps, "xmipslsp");
++    case INSN_CLASS_XNIX:
++      return riscv_subset_supports (rps, "xnix");
+     default:
+       rps->error_handler
+         (_("internal: unreachable INSN_CLASS_*"));
+@@ -3365,6 +3368,8 @@
+       return "xsfvqmaccdod";
+     case INSN_CLASS_XSFVFNRCLIPXFQF:
+       return "xsfvfnrclipxfqf";
++    case INSN_CLASS_XNIX:
++      return "xnix";
+     default:
+       rps->error_handler
+         (_("internal: unreachable INSN_CLASS_*"));
+diff -ru a/include/opcode/riscv.h b/include/opcode/riscv.h
+--- a/include/opcode/riscv.h	2026-12-01 21:29:40.503791944 -0800
++++ b/include/opcode/riscv.h	2026-12-01 21:30:14.469375171 -0800
+@@ -606,6 +606,7 @@
+   INSN_CLASS_XMIPSCMOV,
+   INSN_CLASS_XMIPSEXECTL,
+   INSN_CLASS_XMIPSLSP,
++  INSN_CLASS_XNIX,
+ };
+ 
+ /* This structure holds information for a particular instruction.  */
+diff -ru a/include/opcode/riscv-opc.h b/include/opcode/riscv-opc.h
+--- a/include/opcode/riscv-opc.h	2026-12-01 21:29:40.503684823 -0800
++++ b/include/opcode/riscv-opc.h	2026-12-01 21:30:14.479225596 -0800
+@@ -3848,6 +3848,19 @@
+ #define MASK_MIPS_EHB  0xffffffff
+ #define MATCH_MIPS_IHB 0x00101013
+ #define MASK_MIPS_IHB  0xffffffff
++/* Vendor-specific (Nix) Xnix instructions.  */
++#define MATCH_XCALL 0x0000000b
++#define MASK_XCALL 0x00000fff
++#define MATCH_XTAIL 0x0000008b
++#define MASK_XTAIL 0x00000fff
++#define MATCH_XRET 0x0000002b
++#define MASK_XRET 0xffffffff
++#define MATCH_XLEND 0x0000102b
++#define MASK_XLEND 0xfe007fff
++#define MATCH_XLENDW 0x0200102b
++#define MASK_XLENDW 0xfe007fff
++#define MATCH_XENTRY 0x64902013
++#define MASK_XENTRY 0xffffffff
+ #define MATCH_MIPS_PAUSE 0x00501013
+ #define MASK_MIPS_PAUSE  0xffffffff
+ #define MATCH_MIPS_PREF 0x0000000b
+@@ -5021,6 +5034,12 @@
+ DECLARE_INSN(mips_ehb, MATCH_MIPS_EHB, MASK_MIPS_EHB)
+ DECLARE_INSN(mips_ihb, MATCH_MIPS_IHB, MASK_MIPS_IHB)
+ DECLARE_INSN(mips_pause, MATCH_MIPS_PAUSE, MASK_MIPS_PAUSE)
++DECLARE_INSN(xcall, MATCH_XCALL, MASK_XCALL)
++DECLARE_INSN(xtail, MATCH_XTAIL, MASK_XTAIL)
++DECLARE_INSN(xret, MATCH_XRET, MASK_XRET)
++DECLARE_INSN(xlend, MATCH_XLEND, MASK_XLEND)
++DECLARE_INSN(xlendw, MATCH_XLENDW, MASK_XLENDW)
++DECLARE_INSN(xentry, MATCH_XENTRY, MASK_XENTRY)
+ DECLARE_INSN(mips_pref, MATCH_MIPS_PREF, MASK_MIPS_PREF)
+ #endif /* DECLARE_INSN */
+ #ifdef DECLARE_CSR
+diff -ru a/opcodes/riscv-opc.c b/opcodes/riscv-opc.c
+--- a/opcodes/riscv-opc.c	2026-12-01 21:29:40.503914644 -0800
++++ b/opcodes/riscv-opc.c	2026-12-01 21:32:26.713233761 -0800
+@@ -617,6 +617,7 @@
+ {"snez",        0, INSN_CLASS_I, "d,t",       MATCH_SLTU, MASK_SLTU|MASK_RS1, match_opcode, INSN_ALIAS },
+ {"sltz",        0, INSN_CLASS_I, "d,s",       MATCH_SLT, MASK_SLT|MASK_RS2, match_opcode, INSN_ALIAS },
+ {"sgtz",        0, INSN_CLASS_I, "d,t",       MATCH_SLT, MASK_SLT|MASK_RS1, match_opcode, INSN_ALIAS },
++{"xentry",      0, INSN_CLASS_XNIX, "",       MATCH_XENTRY, MASK_XENTRY, match_opcode, INSN_ALIAS },
+ {"slti",        0, INSN_CLASS_I, "d,s,j",     MATCH_SLTI, MASK_SLTI, match_opcode, 0 },
+ {"slt",         0, INSN_CLASS_I, "d,s,t",     MATCH_SLT, MASK_SLT, match_opcode, 0 },
+ {"slt",         0, INSN_CLASS_I, "d,s,j",     MATCH_SLTI, MASK_SLTI, match_opcode, INSN_ALIAS },
+@@ -3579,6 +3580,16 @@
+ {"mips.sdp", 0, INSN_CLASS_XMIPSLSP, "t,r,Xm^(s)", MATCH_MIPS_SDP, MASK_MIPS_SDP, match_opcode, 0 },
+ {"mips.swp", 0, INSN_CLASS_XMIPSLSP, "t,r,Xm&(s)", MATCH_MIPS_SWP, MASK_MIPS_SWP, match_opcode, 0 },
+ 
++/* Vendor-specific (Nix) Xnix instructions: calls between store paths.
++   The import index of xcall and xtail is a 20-bit unsigned immediate at
++   bit 12.  "XtuN@S" is the generic N-bit immediate operand; the T-Head
++   extensions introduced the operand and the "t" in the name.  */
++{"xcall",  0, INSN_CLASS_XNIX, "Xtu20@12", MATCH_XCALL, MASK_XCALL, match_opcode, 0 },
++{"xtail",  0, INSN_CLASS_XNIX, "Xtu20@12", MATCH_XTAIL, MASK_XTAIL, match_opcode, 0 },
++{"xret",   0, INSN_CLASS_XNIX, "",        MATCH_XRET, MASK_XRET, match_opcode, 0 },
++{"xlend",  0, INSN_CLASS_XNIX, "s,t",     MATCH_XLEND, MASK_XLEND, match_opcode, 0 },
++{"xlendw", 0, INSN_CLASS_XNIX, "s,t",     MATCH_XLENDW, MASK_XLENDW, match_opcode, 0 },
++
+ /* Terminate the list.  */
+ {0, 0, INSN_CLASS_NONE, 0, 0, 0, 0, 0}
+ };
