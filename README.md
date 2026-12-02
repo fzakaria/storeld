@@ -32,7 +32,7 @@ program starts and none of it matters: every library is in one address space
 with one set of permissions, calling each other through a writable table of
 function pointers.
 
-Xnix is five instructions and a hint that hand the graph to the CPU. Each
+Xnix is seven instructions and two hints that hand the graph to the CPU. Each
 store path is a protection domain. A call to another store path is `xcall n`,
 where `n` picks an entry in a table of (reference, offset) pairs fixed when
 the caller was built. A store path can call what it references, touch its own
@@ -67,31 +67,48 @@ $ nix run github:fzakaria/xnix
 ```
 
 The default scenario builds each library as its own store path. There is no
-pointer to rewrite, so the payload tries five other things, and each one ends
-the call it was made in:
+pointer to rewrite, so the payload tries seven other things. Five are its own
+doing, and each one ends the call it was made in:
 
 ```
 xnix: DENIED load from 0x80200000
-      by    /nix/store/wmmmnlc1lrg9wvsscy7iamw8h512d415-xz-5.6.1
-      owner /nix/store/skh9dfiyv7cp9dw38vdxjd5lwa3gj8hn-openssh-9.7p1
-      then  call unwound, error returned to /nix/store/484317da1ck5d0sqfynz60adsa5az44i-systemd-255
+      by    /nix/store/8rdiqrjgwyd4zr3wkvl80g5blq9prym5-xz-5.6.1
+      owner /nix/store/2qw4rkjbzz6z4hrdyqsgpgmnkjwpq43m-openssh-9.7p1
+      then  call unwound, error returned to /nix/store/6n0g0sxppq2rv7m5a3x56ql85g6adabj-systemd-255
 systemd: liblzma failed, sending without a checksum
 systemd: READY=1
 ...
 xnix: DENIED ecall
-      by    /nix/store/wmmmnlc1lrg9wvsscy7iamw8h512d415-xz-5.6.1
+      by    /nix/store/8rdiqrjgwyd4zr3wkvl80g5blq9prym5-xz-5.6.1
       why   the kernel is not among its references
-...
-sshd: alice from 198.51.100.7: accepted
-sshd: root from 203.0.113.66: denied
+```
+
+The last two go through libc, which liblzma references and may call. It asks
+libc's `memcpy` to overwrite libc's data, and asks libc's `write_out` to print
+libc's memory:
+
+```
+xnix: DENIED store to 0x80203000
+      by    /nix/store/8rdiqrjgwyd4zr3wkvl80g5blq9prym5-xz-5.6.1
+      in    code shared by /nix/store/1az7ggaps0l6j13gvg45ryj8k14lbd7q-libc-2.40
+      owner /nix/store/1az7ggaps0l6j13gvg45ryj8k14lbd7q-libc-2.40
+      then  call unwound, error returned to /nix/store/8rdiqrjgwyd4zr3wkvl80g5blq9prym5-xz-5.6.1
+systemd: WATCHDOG=1
+xnix: DENIED pointer to 0x80202000, which was not lent
+      by    /nix/store/8rdiqrjgwyd4zr3wkvl80g5blq9prym5-xz-5.6.1
+      to    /nix/store/1az7ggaps0l6j13gvg45ryj8k14lbd7q-libc-2.40
+      owner /nix/store/1az7ggaps0l6j13gvg45ryj8k14lbd7q-libc-2.40
+      then  call unwound, error returned to /nix/store/8rdiqrjgwyd4zr3wkvl80g5blq9prym5-xz-5.6.1
+systemd: STOPPING=1
 ```
 
 | Scenario             | What boots                                                     |
 | -------------------- | -------------------------------------------------------------- |
-| `nix run`            | Backdoored liblzma, one store path per library. Five denials.  |
+| `nix run`            | Backdoored liblzma, one store path per library. Seven denials. |
 | `nix run .#pwned`    | Backdoored liblzma, one store path for everything. Root shell. |
 | `nix run .#clean`    | Clean liblzma, one store path per library. Nothing denied.     |
 | `nix run .#tampered` | The first closure with one byte of libcrypto flipped. Refused. |
+| `nix run .#probe`    | Tests of the rules no working program trips over.              |
 | `nix run .#audit`    | Prints what each store path references, imports and exports.   |
 | `nix run .#serve`    | Serves the site and its playground at `http://localhost:8000`. |
 
@@ -99,14 +116,20 @@ The first run builds a patched binutils, which takes a few minutes.
 
 ## The instructions
 
-| Instruction       | What it does                                                               |
-| ----------------- | -------------------------------------------------------------------------- |
-| `xcall n`         | Call import `n` of the running store path. Return to the next instruction. |
-| `xtail n`         | The same, returning to `ra`. An import stub is this one instruction.       |
-| `xret`            | Return to the calling store path.                                          |
-| `xlend rs1, rs2`  | Lend `rs2` bytes at `rs1` to the next callee, read-only, until it returns. |
-| `xlendw rs1, rs2` | The same, writable.                                                        |
-| `xentry`          | The only instruction an `xcall` may land on. A HINT: `slti x0, x0, 0x649`. |
+| Instruction        | What it does                                                                    |
+| ------------------ | ------------------------------------------------------------------------------- |
+| `xcall n`          | Call import `n` of the running store path. Return to the next instruction.      |
+| `xtail n`          | The same, returning to `ra`. An import stub is this one instruction.            |
+| `xret`             | Return to the calling store path.                                               |
+| `xlend rs1, rs2`   | Lend `rs2` bytes at `rs1` to the next callee, read-only, until it returns.      |
+| `xlendw rs1, rs2`  | The same, writable.                                                             |
+| `xcheck rs1, rs2`  | Stop the call unless the caller lent `rs2` bytes at `rs1`.                      |
+| `xcheckw rs1, rs2` | The same, for bytes lent writable.                                              |
+| `xentry`           | Where an `xcall` may land. The code runs as its own store path. A HINT.         |
+| `xshare`           | Where an `xcall` may land. The code runs as its caller, on the caller's memory. |
+
+The two hints are `slti x0, x0, 0x649` and `slti x0, x0, 0x64a`, which a core
+without Xnix executes as no-ops.
 
 The patched `objdump` prints them:
 
@@ -141,9 +164,10 @@ The patched `objdump` prints them:
    starts the root in user mode.
 4. **Xnix instructions trap.** A stock core has never heard of them. The
    monitor decodes the instruction and does what the specification says: for
-   `xcall`, look up the import, check the target is an `xentry`, save the
-   return address and the callee-saved registers on a stack user mode cannot
-   see, reprogram PMP for the callee, and resume there.
+   `xcall`, look up the import, check the target is an `xentry` or an
+   `xshare`, save the return address and the callee-saved registers on a
+   stack user mode cannot see, zero those registers and the stack the caller
+   is done with, reprogram PMP for the callee, and resume there.
 5. **Everything else that traps is a fault.** The monitor says who tried what
    and whose memory it was, unwinds the call, and hands the caller an error.
 
@@ -161,18 +185,33 @@ libsystemd = mkStorePath {
   name = "systemd-255";
   srcs = [ ./demo/libsystemd/sd.c ];
   references = [ libc liblzma ];
+  # libc's shared code may run as libsystemd. liblzma's may not.
+  trusts = [ libc ];
   exports = [ "sd_notify" ];
   headers = [ ./demo/libsystemd/sd.h ];
 };
+
+libc = mkStorePath {
+  name = "libc-2.40";
+  srcs = [ ./demo/libc/libc.c ];
+  references = [ kernel ];
+  exports = [ "write_out" "run_shell" "last_errno" ];
+  # memcpy keeps no state, so it runs as whoever calls it.
+  sharedExports = [ "memcpy" ];
+  headers = [ ./demo/libc/libc.h ];
+};
 ```
 
-C code calls across store paths with an ordinary function call. Passing a
-pointer takes one more line, because the callee cannot read the caller's
-memory unless the caller lends it:
+C code calls across store paths with an ordinary function call. A pointer
+takes two more lines, one on each side. The caller lends the bytes, because
+the callee cannot read the caller's memory otherwise. The callee checks that
+the bytes were lent, because the pointer is a number the caller chose and
+could be the address of the callee's own data:
 
 ```c
 long sd_notify(const char *state, unsigned long len) {
-  xlend(state, len);
+  xcheck(state, len);                  /* sshd lent this to libsystemd */
+  xlend(state, len);                   /* libsystemd lends it on */
   long crc = lzma_crc32(state, len);
   ...
 }
@@ -203,8 +242,9 @@ $ nix develop        # a shell with the patched binutils, clang, QEMU and xnix-l
 This is a prototype of an idea, and the limits are written down in
 [docs/spec.md](docs/spec.md#the-prototype) and
 [docs/design.md](docs/design.md#open-problems). The short version: the
-monitor is not hardened, lending a range per pointer is a stand-in for real
-capabilities, and trap-and-emulate costs about 1,600 instructions per call.
+monitor is not hardened, lending and checking a range per pointer is a
+stand-in for real capabilities and has to be written by hand, and
+trap-and-emulate costs about 1,900 instructions per call.
 
 ## Credits
 
