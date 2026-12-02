@@ -30,7 +30,13 @@ let
       summary = "The clean liblzma, with every library its own store path. Nothing is denied. Honest code pays for compartments with one xlend per pointer it passes across a boundary and one xcheck per pointer it is handed.";
     }
     {
+      id = "farm";
+      title = "moo: two packages";
+      summary = "The smallest closure: a program, farm, that calls one function, moo, in one library, cow. cow prints through libc. There is one xtail from farm into cow, one lend, one xtail from cow into libc, one system call, and the returns.";
+    }
+    {
       id = "tampered";
+
       title = "One byte flipped";
       summary = "The first scenario's closure, with a single byte of libcrypto changed after the build. sshd names libcrypto by the SHA-256 of its image, so the closure no longer contains what sshd asked for, and nothing runs.";
     }

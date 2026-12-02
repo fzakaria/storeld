@@ -972,3 +972,47 @@ h3 {
   color: var(--ink);
   font-weight: 500;
 }
+
+.step {
+  margin: 2.6rem 0 1rem;
+  padding-top: 1.4rem;
+  border-top: 1px solid var(--rule);
+  font-size: 1.25rem;
+}
+
+.columns .listing {
+  margin: 0.9rem 0;
+}
+
+.columns div > p:first-child {
+  margin-top: 0;
+}
+
+.columns div > p {
+  margin: 0.9rem 0 0;
+  line-height: 1.55;
+}
+
+.steps {
+  margin: 0.9rem 0 0;
+  padding-left: 1.3rem;
+  line-height: 1.55;
+}
+
+.steps li {
+  margin-bottom: 0.6rem;
+}
+
+.diagram {
+  margin: 1.8rem 0;
+  padding: 1.2rem;
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 0.4rem;
+}
+
+@media (max-width: 56rem) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

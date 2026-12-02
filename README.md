@@ -107,12 +107,18 @@ systemd: STOPPING=1
 | `nix run`            | Backdoored liblzma, one store path per library. Seven denials. |
 | `nix run .#pwned`    | Backdoored liblzma, one store path for everything. Root shell. |
 | `nix run .#clean`    | Clean liblzma, one store path per library. Nothing denied.     |
+| `nix run .#farm`     | The smallest closure: a program and one library. Prints `moo`. |
 | `nix run .#tampered` | The first closure with one byte of libcrypto flipped. Refused. |
 | `nix run .#probe`    | Tests of the rules no working program trips over.              |
 | `nix run .#audit`    | Prints what each store path references, imports and exports.   |
 | `nix run .#serve`    | Serves the site and its playground at `http://localhost:8000`. |
 
 The first run builds a patched binutils, which takes a few minutes.
+
+If the demo is too much at once, start with `farm`. It is a program that calls
+one function in one library, and [the site](https://fzakaria.github.io/xnix/#example)
+walks through it both ways: as an ordinary RISC-V ELF, which
+`nix build .#farm-elf` produces for `readelf` to look at, and as an Xnix image.
 
 ## The instructions
 

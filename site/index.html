@@ -54,124 +54,599 @@
 
       <section id="example" class="prose-section">
         <div class="section-head">
-          <h2>One call, compiled twice</h2>
+          <h2>Start small: a farm and a cow</h2>
           <p>
-            <code>sshd</code> asks OpenSSL whether a key is good:
-            <code>crypto_verify(user, key)</code>. This is what the CPU executes for that line.
+            Two packages. <code>cow</code> is a library with one function, and <code>farm</code> is
+            a program that calls it. The xz demo further down is the same mechanism with more
+            libraries in the way.
           </p>
         </div>
 
         <div class="compare">
           <article>
-            <h3>RISC-V today</h3>
-            <pre class="listing"><span class="comment"># in sshd</span>
-j      crypto_verify@plt
-
-<span class="comment"># crypto_verify@plt, a stub the linker added</span>
-auipc  t3, 0x2
-ld     t3, 208(t3)   <span class="comment"># read an address from a table</span>
-jalr   t1, t3        <span class="comment"># jump to it</span></pre>
-            <p>
-              The table is empty until the program starts. Then the dynamic linker searches a list
-              of directories for a file named <code>libcrypto.so.3</code>, searches that file for a
-              function named <code>crypto_verify</code>, and writes down where it turned up.
-            </p>
-            <p>
-              The table has to be writable for that, and every library in the process can reach it.
-              Rewriting one entry is how the xz backdoor took over <code>sshd</code>.
-            </p>
-            <p class="knows">
-              <b>What the CPU knows:</b> jump to whatever address is in <code>t3</code>.
-            </p>
+            <h3><code>cow.c</code>, the library</h3>
+            <pre class="listing">
+long moo(void) {
+  return puts("moo\n");
+}</pre>
           </article>
-
           <article>
-            <h3>RISC-V with Xnix</h3>
-            <pre class="listing"><span class="comment"># in sshd</span>
-j      crypto_verify
-
-<span class="comment"># crypto_verify, a stub the linker added</span>
-<span class="xnix">xtail  0</span>             <span class="comment"># call entry 0 of my import list</span>
-
-<span class="comment"># sshd's import list: the outside functions it calls</span>
-0   crypto_verify   in openssl-3.3.0, 0x88 bytes in
-1   sd_notify       in systemd-255,   0x178 bytes in
-2   write_out       in libc-2.40,     0x140 bytes in</pre>
-            <p>
-              Every package carries a numbered list of the functions it calls in other packages: its
-              imports. The number after <code>xtail</code> picks one. The list is written when
-              <code>sshd</code> is built, it is read-only, and each entry says which dependency (by
-              the hash of its bytes) and how far into it. Nothing is searched for when the program
-              starts, and nothing is filled in.
-            </p>
-
-            <p>
-              <code>liblzma</code> has no entry for OpenSSL in its own list, because it does not
-              depend on OpenSSL. So there is no number it can put after <code>xtail</code> that gets
-              it there.
-            </p>
-            <p class="knows">
-              <b>What the CPU knows:</b> <code>sshd</code> is calling OpenSSL,
-              <code>sshd</code> depends on OpenSSL, and the target is a function OpenSSL offers.
-            </p>
+            <h3><code>farm.c</code>, the program</h3>
+            <pre class="listing">
+int main(void) {
+  moo();
+  return 0;
+}</pre>
           </article>
         </div>
 
+        <h3 class="step">1. The farm today</h3>
+        <div class="columns">
+          <div>
+            <p>
+              Built as an ordinary RISC-V Linux program, <code>farm</code> is an ELF file. Its link
+              to the cow is three strings: a directory to search, a file name to search for, and a
+              function name to search the file for.
+            </p>
+            <pre class="listing">$ readelf --dynamic farm
+ (RUNPATH)  Library runpath: [/nix/store/…-cow-elf/lib]
+ (NEEDED)   Shared library: [libcow.so]
+$ readelf --relocs farm
+ 0x3440  R_RISCV_JUMP_SLOT  moo + 0
+$ objdump --disassemble farm
+&lt;main&gt;:
+  jal   moo@plt
+&lt;moo@plt&gt;:
+  auipc t3, 0x2
+  ld    t3, 272(t3)   <span class="comment"># load what is at 0x3440</span>
+  jalr  t1, t3        <span class="comment"># jump to it</span></pre>
+          </div>
+          <div>
+            <p>
+              <code>0x3440</code> is empty in the file. Each time the program starts, the dynamic
+              linker searches the directory for <code>libcow.so</code>, searches that for
+              <code>moo</code>, and writes the address it found at <code>0x3440</code>. That slot
+              has to be writable, and so does one in every other library.
+            </p>
+            <p>
+              After that the CPU is told one thing about this call: jump to whatever address is at
+              <code>0x3440</code>. It does not know a farm is calling a cow. Any code in the process
+              can change that address, and any code can jump straight into any library.
+            </p>
+          </div>
+        </div>
+        <figure class="diagram">
+          <svg
+            viewBox="0 0 640 396"
+            role="img"
+            style="
+              display: block;
+              margin-inline: auto;
+              max-width: 44rem;
+              width: 100%;
+              height: auto;
+              font-family: var(--mono);
+            "
+            aria-label="The farm program built as an ordinary RISC-V ELF, and the process it becomes. The file holds a search path and a file name in .dynamic, the string moo in .dynstr, a relocation asking for moo's address to be written at 0x3440, a stub in .plt that jumps through 0x3440, and a writable .got.plt that is empty until the program starts. The process is one address space holding farm, libcow.so, libc.so, the dynamic linker and the stack, and every instruction in it can write every writable row."
+          >
+            <text x="14" y="18" font-size="12" font-weight="bold" fill="var(--ink)">
+              the file: farm (ELF)
+            </text>
+            <rect
+              x="14"
+              y="34"
+              width="290"
+              height="54"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="50" font-size="12" font-weight="bold" fill="var(--ink)">.dynamic</text>
+            <text x="24" y="66" font-size="10.5" fill="var(--ink-muted)">
+              RUNPATH /nix/store/…-cow/lib
+            </text>
+            <text x="24" y="80" font-size="10.5" fill="var(--ink-muted)">NEEDED libcow.so</text>
+            <rect
+              x="14"
+              y="94"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="110" font-size="12" font-weight="bold" fill="var(--ink)">.dynstr</text>
+            <text x="24" y="126" font-size="10.5" fill="var(--ink-muted)">&quot;moo&quot;</text>
+            <rect
+              x="14"
+              y="140"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="156" font-size="12" font-weight="bold" fill="var(--ink)">
+              .rela.plt
+            </text>
+            <text x="24" y="172" font-size="10.5" fill="var(--ink-muted)">
+              put the address of moo at 0x3440
+            </text>
+            <rect
+              x="14"
+              y="186"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="202" font-size="12" font-weight="bold" fill="var(--ink)">.text</text>
+            <text x="24" y="218" font-size="10.5" fill="var(--ink-muted)">main: jal moo@plt</text>
+            <rect
+              x="14"
+              y="232"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="248" font-size="12" font-weight="bold" fill="var(--ink)">.plt</text>
+            <text x="24" y="264" font-size="10.5" fill="var(--ink-muted)">
+              moo@plt: load 0x3440, jump there
+            </text>
+            <rect
+              x="14"
+              y="278"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="#E45756"
+              stroke-width="1.5"
+              stroke-dasharray="5 4"
+            />
+            <text x="24" y="294" font-size="12" font-weight="bold" fill="#E45756">
+              .got.plt writable
+            </text>
+            <text x="24" y="310" font-size="10.5" fill="#E45756">
+              0x3440: empty until the program starts
+            </text>
+            <text x="336" y="18" font-size="12" font-weight="bold" fill="var(--ink)">
+              the process, after the dynamic linker ran
+            </text>
+            <rect
+              x="336"
+              y="34"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="346" y="50" font-size="12" font-weight="bold" fill="var(--ink)">farm r-x</text>
+            <text x="346" y="66" font-size="10.5" fill="var(--ink-muted)">main, moo@plt</text>
+            <rect
+              x="336"
+              y="80"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="#E45756"
+              stroke-width="1.5"
+              stroke-dasharray="5 4"
+            />
+            <text x="346" y="96" font-size="12" font-weight="bold" fill="#E45756">farm rw-</text>
+            <text x="346" y="112" font-size="10.5" fill="#E45756">0x3440: the address of moo</text>
+            <rect
+              x="336"
+              y="126"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="346" y="142" font-size="12" font-weight="bold" fill="var(--ink)">
+              libcow.so r-x
+            </text>
+            <text x="346" y="158" font-size="10.5" fill="var(--ink-muted)">moo</text>
+            <rect
+              x="336"
+              y="172"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="346" y="188" font-size="12" font-weight="bold" fill="var(--ink)">
+              libcow.so rw-
+            </text>
+            <text x="346" y="204" font-size="10.5" fill="var(--ink-muted)">
+              its own table of addresses
+            </text>
+            <rect
+              x="336"
+              y="218"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="346" y="234" font-size="12" font-weight="bold" fill="var(--ink)">
+              libc.so r-x, rw-
+            </text>
+            <text x="346" y="250" font-size="10.5" fill="var(--ink-muted)">
+              write, and everything else
+            </text>
+            <rect
+              x="336"
+              y="264"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="346" y="280" font-size="12" font-weight="bold" fill="var(--ink)">
+              ld.so r-x, rw-
+            </text>
+            <text x="346" y="296" font-size="10.5" fill="var(--ink-muted)">
+              the dynamic linker itself
+            </text>
+            <rect
+              x="336"
+              y="310"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="346" y="326" font-size="12" font-weight="bold" fill="var(--ink)">
+              stack rw-
+            </text>
+            <text x="346" y="342" font-size="10.5" fill="var(--ink-muted)">everybody's frames</text>
+            <text x="320" y="370" text-anchor="middle" font-size="11" fill="var(--ink-muted)">
+              One address space. Any instruction in it can write any rw- row
+            </text>
+            <text x="320" y="384" text-anchor="middle" font-size="11" fill="var(--ink-muted)">
+              and jump into any r-x row.
+            </text>
+          </svg>
+        </figure>
+
+        <h3 class="step">2. The farm on Xnix</h3>
+        <div class="columns">
+          <div>
+            <p>
+              The source does not change. What changes is the last step of the build, where a small
+              linker called <code>xnix-ld</code> does once what the dynamic linker did at every
+              start.
+            </p>
+            <ol class="steps">
+              <li>
+                Nix builds <code>cow</code> first, as it builds any dependency first. The result is
+                a file with a list at the front of the functions it offers: <code>moo</code>, 0xe8
+                bytes in.
+              </li>
+              <li>
+                Nix builds <code>farm</code>. The compiler leaves <code>moo</code> undefined in
+                <code>farm.o</code>, as it always has.
+              </li>
+              <li>
+                <code>xnix-ld</code> opens the finished <code>cow</code>, finds <code>moo</code> in
+                its list, and writes two things into <code>farm</code>: a row in a table, and a
+                one-instruction function named <code>moo</code> that uses the row.
+              </li>
+            </ol>
+          </div>
+          <div>
+            <pre
+              class="listing"
+            ><span class="comment"># written by xnix-ld into farm, as assembly</span>
+.section .xnix.header
+  <span class="comment"># slot 0: /nix/store/…-cow-1.0</span>
+  .byte 0x71, 0x42, 0x2f, 0x3c, …   <span class="comment"># sha256 of cow</span>
+  <span class="comment"># import 0: moo</span>
+  .2byte 0                          <span class="comment"># in slot 0</span>
+  .4byte 0xe8                       <span class="comment"># 0xe8 bytes in</span>
+
+.section .text
+moo:
+  <span class="xnix">xtail 0</span>                           <span class="comment"># call import 0</span></pre>
+            <p>
+              "Import 0" is that row: the first function <code>farm</code> calls in another package.
+              <code>xtail 0</code> tells the CPU to call it.
+            </p>
+            <p>
+              During the build the table is a section in an ELF file,
+              <code>.xnix.header</code>. The file that ships is flat, with the table at byte 0 and
+              the code after it, because that was the least to write for a prototype. A real system
+              would keep ELF and add a segment.
+            </p>
+          </div>
+        </div>
+        <figure class="diagram">
+          <svg
+            viewBox="0 0 640 346"
+            role="img"
+            style="
+              display: block;
+              margin-inline: auto;
+              max-width: 44rem;
+              width: 100%;
+              height: auto;
+              font-family: var(--mono);
+            "
+            aria-label="The farm program built as an Xnix image, and the machine while farm's code runs. The image is 4096 bytes: a header at byte 0, references at 0x38 where slot 0 is the SHA-256 of the cow image, imports at 0x5c where import 0 is slot 0 plus 0xe8, exports at 0x68, and code at 0xe4 where the stub for moo is the single instruction xtail 0. While farm runs it can read and execute its own image and use the stack below it. The cow image is not accessible and can only be entered with xtail 0 at offset 0xe8. The libc image is not accessible and farm has no slot for it."
+          >
+            <text x="14" y="18" font-size="12" font-weight="bold" fill="var(--ink)">
+              the file: farm-1.0 (Xnix image)
+            </text>
+            <rect
+              x="14"
+              y="34"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="50" font-size="12" font-weight="bold" fill="var(--ink)">
+              0x00 header
+            </text>
+            <text x="24" y="66" font-size="10.5" fill="var(--ink-muted)">
+              XNIXIMG1, sizes, start at 0xe4
+            </text>
+            <rect
+              x="14"
+              y="80"
+              width="290"
+              height="54"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="96" font-size="12" font-weight="bold" fill="var(--ink)">
+              0x38 references
+            </text>
+            <text x="24" y="112" font-size="10.5" fill="var(--ink-muted)">
+              slot 0 = sha256 71422f3c0ad5…
+            </text>
+            <text x="24" y="126" font-size="10.5" fill="var(--ink-muted)">(cow-1.0)</text>
+            <rect
+              x="14"
+              y="140"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--accent)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="156" font-size="12" font-weight="bold" fill="var(--accent)">
+              0x5c imports
+            </text>
+            <text x="24" y="172" font-size="10.5" fill="var(--accent)">
+              import 0 = slot 0 + 0xe8 (moo)
+            </text>
+            <rect
+              x="14"
+              y="186"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="202" font-size="12" font-weight="bold" fill="var(--ink)">
+              0x68 exports
+            </text>
+            <text x="24" y="218" font-size="10.5" fill="var(--ink-muted)">main at 0xe4</text>
+            <rect
+              x="14"
+              y="232"
+              width="290"
+              height="68"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="24" y="248" font-size="12" font-weight="bold" fill="var(--ink)">
+              0xe4 code
+            </text>
+            <text x="24" y="264" font-size="10.5" fill="var(--ink-muted)">
+              xentry; call main; xret
+            </text>
+            <text x="24" y="278" font-size="10.5" fill="var(--ink-muted)">moo: xtail 0</text>
+            <text x="24" y="292" font-size="10.5" fill="var(--ink-muted)">
+              main: call moo; return 0
+            </text>
+            <text x="336" y="18" font-size="12" font-weight="bold" fill="var(--ink)">
+              the machine, while farm's code runs
+            </text>
+            <rect
+              x="336"
+              y="34"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="346" y="50" font-size="12" font-weight="bold" fill="var(--ink)">
+              farm-1.0 0x80200000
+            </text>
+            <text x="346" y="66" font-size="10.5" fill="var(--ink-muted)">
+              read and execute: its own image
+            </text>
+            <rect
+              x="336"
+              y="80"
+              width="290"
+              height="40"
+              rx="4"
+              fill="none"
+              stroke="var(--ink)"
+              stroke-width="1.5"
+            />
+            <text x="346" y="96" font-size="12" font-weight="bold" fill="var(--ink)">
+              stack 0x8010…
+            </text>
+            <text x="346" y="112" font-size="10.5" fill="var(--ink-muted)">
+              read and write: below farm's frames
+            </text>
+            <rect
+              x="336"
+              y="126"
+              width="290"
+              height="54"
+              rx="4"
+              fill="none"
+              stroke="var(--accent)"
+              stroke-width="1.5"
+              stroke-dasharray="5 4"
+            />
+            <text x="346" y="142" font-size="12" font-weight="bold" fill="var(--accent)">
+              cow-1.0 0x80202000
+            </text>
+            <text x="346" y="158" font-size="10.5" fill="var(--accent)">no access.</text>
+            <text x="346" y="172" font-size="10.5" fill="var(--accent)">
+              xtail 0 enters it, at +0xe8 only
+            </text>
+            <rect
+              x="336"
+              y="186"
+              width="290"
+              height="54"
+              rx="4"
+              fill="none"
+              stroke="#E45756"
+              stroke-width="1.5"
+              stroke-dasharray="5 4"
+            />
+            <text x="346" y="202" font-size="12" font-weight="bold" fill="#E45756">
+              libc-2.40 0x80204000
+            </text>
+            <text x="346" y="218" font-size="10.5" fill="#E45756">no access, and no slot:</text>
+            <text x="346" y="232" font-size="10.5" fill="#E45756">farm has no way to name it</text>
+            <text x="320" y="320" text-anchor="middle" font-size="11" fill="var(--ink-muted)">
+              Everything in the file is read-only and under one hash.
+            </text>
+            <text x="320" y="334" text-anchor="middle" font-size="11" fill="var(--ink-muted)">
+              The CPU redraws the right-hand side on every xcall and xret.
+            </text>
+          </svg>
+        </figure>
+        <div class="columns">
+          <p>
+            Now the CPU is told something it can check: <code>farm</code> is calling
+            <code>cow</code>, <code>farm</code> lists <code>cow</code> as a dependency, and 0xe8 is
+            a place <code>cow</code> allows calls to land. While <code>farm</code> runs it cannot
+            read or write <code>cow</code>'s memory, and <code>cow</code> cannot touch
+            <code>farm</code>'s.
+          </p>
+          <p>
+            <code>cow</code> prints through <code>libc</code>, so <code>libc</code> is loaded too.
+            But <code>farm</code> does not depend on <code>libc</code>, so its table has no row for
+            it, and there is no number <code>farm</code> can put after <code>xtail</code> that
+            reaches it.
+            <a href="?scenario=farm#playground">Step through the farm in the playground.</a>
+          </p>
+        </div>
+
+        <h3 class="step">3. Nix's words, and the machine's</h3>
         <table class="map">
           <thead>
             <tr>
               <th>What Nix calls it</th>
-              <th>What it is when the program runs today</th>
-              <th>What it is on Xnix</th>
+              <th>When the program runs today</th>
+              <th>On Xnix</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td>
-                A <b>store path</b>: one built package, such as
-                <code>/nix/store/…-openssl-3.3.0</code>
+                A <b>store path</b>: one built package, such as <code>/nix/store/…-cow-1.0</code>
               </td>
-              <td>Some pages in an address space it shares with every other library</td>
+              <td>Some pages in an address space shared with every other library</td>
               <td>A compartment with its own memory, which the CPU tells apart from the others</td>
             </tr>
             <tr>
-              <td>A <b>reference</b>: <code>sshd</code> depends on OpenSSL</td>
+              <td>A <b>reference</b>: <code>farm</code> depends on <code>cow</code></td>
               <td>
                 A directory to search (<code>RUNPATH</code>) and a file name (<code>NEEDED</code>)
               </td>
-              <td>A <b>slot</b> in the caller's header, holding the hash of the one image meant</td>
+              <td>A <b>slot</b>: the SHA-256 of the one <code>cow</code> that was built against</td>
             </tr>
             <tr>
-              <td>A function in a dependency</td>
+              <td>A function in a dependency: <code>moo</code></td>
               <td>A name, looked up at every start, kept in a writable pointer</td>
-              <td>An <b>import</b>: a slot and an offset, fixed when the caller is built</td>
+              <td>An <b>import</b>: a slot and an offset, written once at build</td>
             </tr>
             <tr>
               <td>A call into a dependency</td>
               <td><code>jalr</code> through that pointer</td>
-              <td>
-                <code>xcall n</code> or <code>xtail n</code>, where <code>n</code> picks an import
-              </td>
+              <td><code>xtail n</code>, where <code>n</code> picks an import</td>
             </tr>
             <tr>
-              <td>No reference: <code>liblzma</code> does not depend on OpenSSL</td>
-              <td>Nothing. <code>liblzma</code> can reach OpenSSL and <code>sshd</code> anyway.</td>
+              <td>No reference: <code>farm</code> does not depend on <code>libc</code></td>
+              <td>Nothing. <code>farm</code> can reach <code>libc</code> anyway.</td>
               <td>No slot, so no import, so no instruction that goes there</td>
             </tr>
             <tr>
-              <td>A <b>closure</b>: a package and everything it depends on</td>
+              <td>A <b>closure</b>: a package and everything under it</td>
               <td>Whatever the dynamic linker happened to load</td>
               <td>One hash that covers every byte the machine will run</td>
             </tr>
           </tbody>
         </table>
 
+        <h3 class="step">4. What you give up</h3>
+        <div class="columns">
+          <p>
+            Everything is decided when a package is built, and that is the trade.
+            <code>dlopen</code> does not work: a library picked by a string at run time has no row
+            in anybody's table. Neither does <code>LD_PRELOAD</code>, or swapping in a patched
+            library without rebuilding what uses it. The prototype has none of them.
+          </p>
+          <p>
+            Nix users already live with most of that. A store path is immutable and its dependencies
+            are fixed when it is built. Plugins are the real loss: a program that finds its
+            extensions at run time would have to name them at build time.
+            <a href="https://github.com/fzakaria/xnix/blob/main/docs/design.md#open-problems"
+              >The design notes list the rest.</a
+            >
+          </p>
+        </div>
+
         <p class="aside">
-          The other instructions are there because a call is not the only thing that crosses between
-          packages. <code>xret</code> returns. <code>xlend</code> and <code>xcheck</code> are for
-          pointers: a caller lends the bytes behind one, and a callee checks that they were lent.
-          <code>xentry</code> and <code>xshare</code> mark the functions a package offers.
-          <a href="#instructions">Each one is described below.</a>
+          A call is not the only thing that crosses between packages, which is what the other
+          instructions are for. <code>xret</code> returns. <code>xlend</code> and
+          <code>xcheck</code> are for pointers: a caller lends the bytes behind one, and a callee
+          checks that they were lent. <code>xentry</code> and <code>xshare</code> mark the functions
+          a package offers. <a href="#instructions">Each one is described below.</a>
         </p>
       </section>
 

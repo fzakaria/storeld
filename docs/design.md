@@ -457,9 +457,17 @@ interpreter that runs it is one store path with the union of every
 script's needs. Nix's graph is right, and the unit of execution does not
 line up with it.
 
-**Code made at run time.** A JIT writes code that has no hash. `dlopen`
-picks a library by a string. The second is easier: a path that is not
-among the caller's references can simply fail to open.
+**Nothing is decided at run time.** Every call between store paths is a
+row in a table written when the caller was built. `dlopen` picks a library
+by a string, and there is no row for a string. `LD_PRELOAD` and symbol
+interposition are gone for the same reason, and a patched library cannot be
+swapped in under a program without rebuilding the program. The prototype
+has none of them. Opening a library that is among the caller's references
+could be made to work, with an instruction that takes its slot and offset
+from registers and still lands on an `xentry`. A plugin found at run time
+could not, short of treating the plugin as a new root.
+
+**Code made at run time.** A JIT writes code that has no hash.
 
 **Everything a real ABI has.** Threads, signals, `setjmp`, C++ exceptions
 that unwind across a store path boundary.
