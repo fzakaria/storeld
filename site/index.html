@@ -91,18 +91,22 @@ jalr   t1, t3        <span class="comment"># jump to it</span></pre>
 j      crypto_verify
 
 <span class="comment"># crypto_verify, a stub the linker added</span>
-<span class="xnix">xtail  0</span>             <span class="comment"># call my import number 0</span>
+<span class="xnix">xtail  0</span>             <span class="comment"># call entry 0 of my import list</span>
 
-<span class="comment"># sshd's header: read-only, covered by sshd's hash</span>
-slot 1    openssl-3.3.0, by the SHA-256 of its bytes
-import 0  crypto_verify = slot 1 + 0x88</pre>
+<span class="comment"># sshd's import list: the outside functions it calls</span>
+0   crypto_verify   in openssl-3.3.0, 0x88 bytes in
+1   sd_notify       in systemd-255,   0x178 bytes in
+2   write_out       in libc-2.40,     0x140 bytes in</pre>
             <p>
-              Import 0 was written when <code>sshd</code> was built: OpenSSL, named by the hash of
-              its bytes, and how far into those bytes the function is. Nothing is searched for when
-              the program starts, and nothing is filled in.
+              Every package carries a numbered list of the functions it calls in other packages: its
+              imports. The number after <code>xtail</code> picks one. The list is written when
+              <code>sshd</code> is built, it is read-only, and each entry says which dependency (by
+              the hash of its bytes) and how far into it. Nothing is searched for when the program
+              starts, and nothing is filled in.
             </p>
+
             <p>
-              <code>liblzma</code> has no row for OpenSSL in its own header, because it does not
+              <code>liblzma</code> has no entry for OpenSSL in its own list, because it does not
               depend on OpenSSL. So there is no number it can put after <code>xtail</code> that gets
               it there.
             </p>
