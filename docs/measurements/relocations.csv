@@ -1,0 +1,9 @@
+program,objects,store_paths,named_relocations
+git,8,6,509
+sshd,10,7,906
+curl,28,16,4603
+python3,7,3,5296
+firefox,85,56,31071
+nix,79,59,39823
+clang,13,10,48075
+qemu-system-riscv64,169,124,56111
