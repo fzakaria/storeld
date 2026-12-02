@@ -115,12 +115,17 @@ identify the same thing, and the header would still carry both.
 
 ### Exports are marked in the code
 
-An import's offset has to land on an `xentry`. The alternative was an
-export table the CPU checks the offset against. A marker instruction needs
-no lookup, and RISC-V already works this way for indirect branches:
-[Zicfilp's `lpad`][zicfilp] is a HINT (`auipc x0`) that a branch has to
-land on. `xentry` is `slti x0, x0, 0x649`, from the HINT space reserved for
-custom use, so an export costs a core without Xnix nothing.
+An import's offset has to land on an `xentry` or an `xshare`. The
+alternative was an export table the CPU checks the offset against. A marker
+instruction needs no lookup, and RISC-V already works this way for indirect
+branches: [Zicfilp's `lpad`][zicfilp] is a HINT (`auipc x0`) that a branch
+has to land on. The two markers are `slti x0, x0, 0x649` and
+`slti x0, x0, 0x64a`, from the HINT space reserved for custom use, so an
+export costs a core without Xnix nothing.
+
+Which marker an export starts with says how its code runs.
+[What the rules guarantee](#what-the-rules-guarantee-and-what-they-leave-to-the-callee)
+says why there are two.
 
 ### The CPU keeps the return address
 
@@ -174,9 +179,11 @@ them. [Compartments on CHERI][cheri-compartment] still need somebody to
 supply that second answer, and the systems under [prior art](#prior-art)
 take it from the dynamic linker or from a firmware build.
 
-On RVY, passing a pointer would be the lend. `xlend`, `xlendw`, the limit
-on lends per call and the pending-lend state would go. The import table,
-`xentry`, the trusted stack and the kernel as a store path would stay.
+On RVY, passing a pointer would be the lend, and a pointer the caller made
+could not reach the callee's data. `xlend`, `xlendw`, `xcheck`, `xcheckw`,
+the limit on lends per call and the pending-lend state would go. The import
+table, the two landing pads, the trusted stack and the kernel as a store
+path would stay.
 
 The prototype does not do that, for two reasons. The claim it exists to
 test is that a package manager's graph can be the source of the
@@ -186,8 +193,8 @@ stock QEMU, and an interpreter small enough to ship in a web page. A
 CHERI version needs a CHERI compiler and emulator, pointers of 16 bytes,
 and a new ABI for every package in a closure.
 
-The range rule that stands in for capabilities has holes that CHERI does
-not have. The next section lists them.
+The range rule that stands in for capabilities leaves work to the callee
+that CHERI does not. The next section says what.
 
 There is one place where Xnix may give something back. A tag is not part
 of a file, so a CHERI program cannot be stored with its pointers already
@@ -208,46 +215,68 @@ code is in the store path, and they are what stops the five attempts in
 the demo.
 
 The rules say nothing about what a store path does because another one
-asked. There are three ways that goes wrong, and all three are open in
-version 0.1.
+asked. Version 0.1 left three ways for that to go wrong, and version 0.2
+is the answer to them.
 
-A caller can aim a callee at the callee's own data. Give libc an exported
-`memcpy`. liblzma calls it with a destination inside libc's writable
-data, and libc does the store, because libc may write there. libc
-references the kernel, so a store path that can corrupt libc has a route
-to a system call it was never given. The demo's libc has a mild case
-already: `write_out` passes its argument to the kernel, the kernel checks
-the buffer against the current image, which is libc, and so `write_out`
-called with an address inside libc prints libc's memory.
+**Leftovers.** A callee could read what earlier code left on the stack,
+because everything below the caller's `sp` is in its window, and what the
+caller left in the callee-saved registers. Now `xcall` zeroes the stack
+the caller is finished with and `xret` zeroes the stack the callee used.
+The callee-saved registers were already saved for the return, so `xcall`
+zeroes them too. [CHERIoT][cheriot-book]'s switcher does the same, with a
+register that tracks how deep the stack went.
 
-A callee can aim its caller at the caller's own data, by returning an
-address inside the caller and waiting for the caller to store through it.
+**A callee aimed at itself.** Give libc an exported `memcpy`. liblzma
+calls it with a destination inside libc's writable data, and libc does the
+store, because libc may write there. libc references the kernel, so a
+store path that can corrupt libc has a route to a system call it was never
+given, through an import nobody would look at twice.
 
-A callee can read what earlier code left on the stack. Everything below
-the caller's `sp` is in the window, and nothing zeroes it between calls.
+`memcpy` keeps no state, and code that keeps no state has no reason to run
+as libc. An export that starts with `xshare` runs as whoever called it:
+the caller's memory, the callee's read-only bytes, none of the callee's
+data. Aimed at libc's data, it faults, because liblzma cannot write
+there. CHERIoT calls these shared libraries and tells them apart from
+compartments. Shared code cannot make an `xcall`, since its operands index
+a table that belongs to an image other than the one running.
 
-This is the guarantee a process or a kernel gets from an MMU, and it comes
-with the same duty. A kernel checks every pointer a system call hands it.
-A library was written to trust its caller, and porting one to Xnix means
-finding the exports where that trust is misplaced. On CHERI the first two
-cases fault without any porting, because a pointer made by liblzma cannot
-carry the right to write libc's data.
+The decision runs both ways. The callee decides which of its exports are
+shared, by which marker it puts there. The caller decides whether to let
+that code run as itself, and `xnix-ld` refuses the import unless the
+store path lists the reference in `trusts`. A liblzma release that turned
+`lzma_crc32` into shared code, to run as libsystemd, would stop
+libsystemd's build.
 
-Three additions would close the cases without capabilities. None is
-implemented.
+**A callee that does keep state.** `write_out` has to run as libc, because
+only libc references the kernel. It takes a pointer and hands it to the
+kernel, and the kernel checks the buffer against the image that made the
+system call, which is libc. In version 0.1, `write_out` called with an
+address inside libc printed libc's memory. libcrypto had it worse:
+`crypto_verify` called with the address of the key on file, as the key to
+verify, compared a key with itself and said yes.
 
-- Zero the stack a callee used when `xret` runs, and the part of the
-  window the caller itself used when `xcall` runs. CHERIoT's switcher does
-  this with a register that tracks how deep the stack went.
-- Let an import ask for the callee's code to run as the caller: the
-  caller's memory rights, the callee's read-only bytes, no access to the
-  callee's writable data, and no `xcall`. `memcpy`, `strlen` and the rest
-  of the code that keeps no state would be imported that way and could not
-  be aimed at anything the caller cannot already touch. CHERIoT calls
-  these shared libraries and tells them apart from compartments.
-- Give a callee that does keep state an instruction that tests whether a
-  range was lent for the current call, and have the kernel test a buffer
-  against the lends, not against everything the current image may touch.
+`xcheck` faults unless a range was lent for the current call. An entry
+that uses a pointer argument checks it first. This is what a kernel does
+with every pointer a system call hands it, made one instruction.
+
+### What is still the callee's job
+
+The first two fixes are the hardware's. The third is a tool, and using it
+is up to whoever writes the callee. Four things remain a porting duty, and
+they are the cost of doing this without capabilities:
+
+- An entry that forgets `xcheck` is a hole. A C library was written to
+  trust its caller, and porting one means finding every export that takes
+  a pointer. On CHERI none of this is needed, because a pointer made by
+  liblzma cannot carry the right to touch libc's data.
+- A callee can return an address inside its caller. No instruction helps
+  here: the caller knows what it lent and has to compare.
+- Argument registers the caller did not set still hold what the caller
+  had in them. The hardware does not know how many arguments a function
+  takes.
+- Shared code is trusted with everything its caller has. Marking a
+  function shared when it keeps state does no harm, because it will fault
+  on its own data. Trusting a reference that should not be trusted does.
 
 ### The kernel is a store path
 
@@ -280,13 +309,18 @@ the emulator in `emu/` running the `clean` scenario:
 
 | Instruction      | Machine-mode instructions |
 | ---------------- | ------------------------- |
-| `xtail` (a call) | about 820                 |
-| `xret`           | about 750                 |
+| `xtail` (a call) | about 1,050               |
+| `xret`           | about 870                 |
+| `xtail` (shared) | about 900                 |
+| `xret` (shared)  | about 770                 |
 | `xlend`          | about 220                 |
+| `xcheck`         | about 185                 |
 
 A PLT call is three instructions and a load. So the prototype is the
 slowest implementation there could be, and it is not evidence about speed.
 Most of the count is the trap itself and rewriting sixteen PMP registers.
+Zeroing the stack is about 200 of a call's instructions and 100 of a
+return's, for the 512 bytes the prototype hands out at a time.
 
 ### What silicon would pay
 
@@ -346,9 +380,10 @@ two releases shows it. The real backdoor reached `system()` by parsing ELF
 structures at run time so that no such record existed.
 
 **Everybody references libc.** One store path holding `memcpy` and
-`execve` is too coarse. Either libc is split, or imports get a policy:
-which symbols of a reference a store path may import, checked when the
-image is built or loaded.
+`execve` is too coarse. Shared code takes `memcpy` out of the question,
+since it no longer runs as libc. For the rest, either libc is split, or
+imports get a policy: which symbols of a reference a store path may
+import, checked when the image is built or loaded.
 
 **Data in a lend is not checked.** A callee can write anything into a
 buffer it was lent for writing. Xnix confines where a store path can
@@ -365,7 +400,7 @@ linker that interposes on calls between them. [CompartOS][compartos] does
 linkage-based compartments for embedded systems on CHERI.
 [CHERIoT][cheriot-book] has compartments with import and export tables
 resolved at link time, a switcher with a trusted stack, a distinction
-between compartments and shared libraries that Xnix lacks, and
+between compartments and shared libraries that Xnix copies, and
 [`cheriot-audit`][cheriot-audit], which checks a linker-emitted report of
 who imports what against a policy. The [SoK on software
 compartmentalization][sok] covers 211 research systems.
@@ -400,9 +435,14 @@ part. Nix decided already, for every package, for a different reason.
 
 **Pointers inside lent data.** See the choice above. Needs capabilities.
 
-**Acting for another store path.** Pointer arguments aimed at the callee,
-returned pointers aimed at the caller, and stale data on the stack. See
-[what the rules guarantee](#what-the-rules-guarantee-and-what-they-leave-to-the-callee).
+**Checks by hand.** `xcheck` has to be written into every entry that takes
+a pointer, and nothing fails when one is missing. A linker that knew each
+export's signature could put the checks in the export's thunk. See
+[what is still the callee's job](#what-is-still-the-callees-job).
+
+**Callbacks from shared code.** Shared code cannot make an `xcall`, and a
+function it calls back into cannot either, so `qsort` with a comparator
+that crosses a store path does not work.
 
 **Callbacks.** `qsort` calls back into its caller, which is a call against
 the direction of the reference. A caller needs to be able to lend an entry
