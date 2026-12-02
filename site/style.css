@@ -877,3 +877,98 @@ h3 {
     transition: none !important;
   }
 }
+
+/* ---- the example: one call compiled twice ---- */
+
+.aside {
+  max-width: 44rem;
+  margin: 1.2rem 0 0;
+  color: var(--ink-muted);
+  font-size: 0.95rem;
+  line-height: 1.55;
+}
+
+.compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2rem;
+}
+
+@media (max-width: 56rem) {
+  .compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.compare article {
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 0.4rem;
+  padding: 1.2rem 1.4rem;
+}
+
+.compare h3 {
+  margin: 0 0 0.8rem;
+}
+
+.compare p {
+  margin: 0.8rem 0 0;
+  line-height: 1.55;
+}
+
+.compare .knows {
+  border-top: 1px solid var(--rule);
+  padding-top: 0.8rem;
+}
+
+.listing {
+  margin: 0;
+  overflow-x: auto;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: 0.3rem;
+  padding: 0.8rem 1rem;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+
+.listing .comment {
+  color: var(--ink-muted);
+}
+
+.listing .xnix {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.map {
+  width: 100%;
+  margin-top: 2rem;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+
+.map th {
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  padding: 0.5rem 1rem 0.5rem 0;
+  border-bottom: 1px solid var(--ink);
+}
+
+.map td {
+  width: 33%;
+  vertical-align: top;
+  padding: 0.7rem 1rem 0.7rem 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.map td:last-child {
+  color: var(--ink);
+  font-weight: 500;
+}

@@ -18,6 +18,7 @@
         <span>Xnix</span>
       </a>
       <nav aria-label="Sections">
+        <a href="#example">Example</a>
         <a href="#playground">Playground</a>
         <a href="#instructions">Instructions</a>
         <a href="#rules">Rules</a>
@@ -30,17 +31,143 @@
         <p class="kicker">rv64im_xnix · a vendor extension · version 0.2</p>
         <h1>Your CPU has never heard of <code>/nix/store</code>.</h1>
         <p class="lede">
-          Nix knows, for every package, exactly which other packages it can reach. That graph is
-          checked when the package is built and thrown away when it runs: one address space, one set
-          of permissions, and a writable table of function pointers between every library.
+          When a program calls a function in a library, the CPU sees a jump to an address. It does
+          not know what a library is, which one is calling, or which one is being called. So every
+          library in a process can read, write and call everything, and in 2024 a compression
+          library used that to take over <code>sshd</code>.
         </p>
         <p class="lede">
-          Xnix is seven instructions and two hints that give the graph to the CPU. A store path can
-          call what it references and nothing else. Below, the 2024 xz backdoor runs against it.
+          Nix does know. For every package it records which other packages that one depends on. Xnix
+          is a small RISC-V extension that hands the list to the CPU. Its call instruction means
+          "call a function in a package I depend on", and there is no way to write a call to
+          anything else.
+        </p>
+        <p class="aside">
+          These are not Nix commands turned into opcodes. Nothing here builds or copies a package.
+          They are the instructions a running program uses to call into a library.
         </p>
         <p class="actions">
           <a class="button" href="#playground">Run the backdoor in this tab</a>
           <code class="shell">nix run github:fzakaria/xnix</code>
+        </p>
+      </section>
+
+      <section id="example" class="prose-section">
+        <div class="section-head">
+          <h2>One call, compiled twice</h2>
+          <p>
+            <code>sshd</code> asks OpenSSL whether a key is good:
+            <code>crypto_verify(user, key)</code>. This is what the CPU executes for that line.
+          </p>
+        </div>
+
+        <div class="compare">
+          <article>
+            <h3>RISC-V today</h3>
+            <pre class="listing"><span class="comment"># in sshd</span>
+j      crypto_verify@plt
+
+<span class="comment"># crypto_verify@plt, a stub the linker added</span>
+auipc  t3, 0x2
+ld     t3, 208(t3)   <span class="comment"># read an address from a table</span>
+jalr   t1, t3        <span class="comment"># jump to it</span></pre>
+            <p>
+              The table is empty until the program starts. Then the dynamic linker searches a list
+              of directories for a file named <code>libcrypto.so.3</code>, searches that file for a
+              function named <code>crypto_verify</code>, and writes down where it turned up.
+            </p>
+            <p>
+              The table has to be writable for that, and every library in the process can reach it.
+              Rewriting one entry is how the xz backdoor took over <code>sshd</code>.
+            </p>
+            <p class="knows">
+              <b>What the CPU knows:</b> jump to whatever address is in <code>t3</code>.
+            </p>
+          </article>
+
+          <article>
+            <h3>RISC-V with Xnix</h3>
+            <pre class="listing"><span class="comment"># in sshd</span>
+j      crypto_verify
+
+<span class="comment"># crypto_verify, a stub the linker added</span>
+<span class="xnix">xtail  0</span>             <span class="comment"># call my import number 0</span>
+
+<span class="comment"># sshd's header: read-only, covered by sshd's hash</span>
+slot 1    openssl-3.3.0, by the SHA-256 of its bytes
+import 0  crypto_verify = slot 1 + 0x88</pre>
+            <p>
+              Import 0 was written when <code>sshd</code> was built: OpenSSL, named by the hash of
+              its bytes, and how far into those bytes the function is. Nothing is searched for when
+              the program starts, and nothing is filled in.
+            </p>
+            <p>
+              <code>liblzma</code> has no row for OpenSSL in its own header, because it does not
+              depend on OpenSSL. So there is no number it can put after <code>xtail</code> that gets
+              it there.
+            </p>
+            <p class="knows">
+              <b>What the CPU knows:</b> <code>sshd</code> is calling OpenSSL,
+              <code>sshd</code> depends on OpenSSL, and the target is a function OpenSSL offers.
+            </p>
+          </article>
+        </div>
+
+        <table class="map">
+          <thead>
+            <tr>
+              <th>What Nix calls it</th>
+              <th>What it is when the program runs today</th>
+              <th>What it is on Xnix</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                A <b>store path</b>: one built package, such as
+                <code>/nix/store/…-openssl-3.3.0</code>
+              </td>
+              <td>Some pages in an address space it shares with every other library</td>
+              <td>A compartment with its own memory, which the CPU tells apart from the others</td>
+            </tr>
+            <tr>
+              <td>A <b>reference</b>: <code>sshd</code> depends on OpenSSL</td>
+              <td>
+                A directory to search (<code>RUNPATH</code>) and a file name (<code>NEEDED</code>)
+              </td>
+              <td>A <b>slot</b> in the caller's header, holding the hash of the one image meant</td>
+            </tr>
+            <tr>
+              <td>A function in a dependency</td>
+              <td>A name, looked up at every start, kept in a writable pointer</td>
+              <td>An <b>import</b>: a slot and an offset, fixed when the caller is built</td>
+            </tr>
+            <tr>
+              <td>A call into a dependency</td>
+              <td><code>jalr</code> through that pointer</td>
+              <td>
+                <code>xcall n</code> or <code>xtail n</code>, where <code>n</code> picks an import
+              </td>
+            </tr>
+            <tr>
+              <td>No reference: <code>liblzma</code> does not depend on OpenSSL</td>
+              <td>Nothing. <code>liblzma</code> can reach OpenSSL and <code>sshd</code> anyway.</td>
+              <td>No slot, so no import, so no instruction that goes there</td>
+            </tr>
+            <tr>
+              <td>A <b>closure</b>: a package and everything it depends on</td>
+              <td>Whatever the dynamic linker happened to load</td>
+              <td>One hash that covers every byte the machine will run</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <p class="aside">
+          The other instructions are there because a call is not the only thing that crosses between
+          packages. <code>xret</code> returns. <code>xlend</code> and <code>xcheck</code> are for
+          pointers: a caller lends the bytes behind one, and a callee checks that they were lent.
+          <code>xentry</code> and <code>xshare</code> mark the functions a package offers.
+          <a href="#instructions">Each one is described below.</a>
         </p>
       </section>
 
