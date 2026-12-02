@@ -45,6 +45,9 @@
       run = import ./nix/run.nix { inherit pkgs monitor; };
       runners = lib.mapAttrs (name: closure: run { inherit name closure; }) scenarios;
 
+      # A second, much smaller machine than QEMU, which also runs in a browser.
+      emu = import ./nix/emu.nix { inherit pkgs; };
+
       # Wrap a derivation as a `nix run` app.
       app = program: {
         type = "app";
@@ -54,6 +57,8 @@
     {
       packages.${system} = {
         inherit binutils xnix-ld monitor;
+        emu = emu.native;
+        emu-wasm = emu.wasm;
         default = runners.demo;
       }
       // lib.mapAttrs' (name: closure: lib.nameValuePair "closure-${name}" closure) demo.closures;
@@ -64,12 +69,16 @@
       };
 
       # Each scenario boots on QEMU and prints what tests/<name>.expect says.
+      # The small machine then has to print the same bytes QEMU did.
       checks.${system} = lib.mapAttrs (
         name: runner:
         pkgs.runCommand "check-${name}" { } ''
-          ${lib.getExe runner} > transcript.txt || true
-          cat transcript.txt
-          ${pkgs.runtimeShell} ${./tests/check.sh} transcript.txt ${./tests + "/${name}.expect"}
+          ${lib.getExe runner} > qemu.txt || true
+          cat qemu.txt
+          ${pkgs.runtimeShell} ${./tests/check.sh} qemu.txt ${./tests + "/${name}.expect"}
+
+          ${lib.getExe emu.native} ${monitor}/monitor.bin ${scenarios.${name}} > emu.txt || true
+          diff qemu.txt emu.txt
           touch $out
         ''
       ) runners;
