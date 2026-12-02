@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Xnix: a RISC-V extension for the Nix store</title>
+    <meta
+      name="description"
+      content="Xnix is a RISC-V extension that keeps the Nix dependency graph alive at run time. A store path can call what it references and nothing else. Run the xz backdoor against it in this tab."
+    />
+    <link rel="icon" href="mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="masthead">
+      <a class="brand" href="#top">
+        <img src="mark.svg" width="36" height="36" alt="" />
+        <span>Xnix</span>
+      </a>
+      <nav aria-label="Sections">
+        <a href="#playground">Playground</a>
+        <a href="#instructions">Instructions</a>
+        <a href="#rules">Rules</a>
+        <a href="https://github.com/fzakaria/xnix">GitHub</a>
+      </nav>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <p class="kicker">rv64im_xnix · a vendor extension · version 0.1</p>
+        <h1>Your CPU has never heard of <code>/nix/store</code>.</h1>
+        <p class="lede">
+          Nix knows, for every package, exactly which other packages it can reach. That graph is
+          checked when the package is built and thrown away when it runs: one address space, one
+          set of permissions, and a writable table of function pointers between every library.
+        </p>
+        <p class="lede">
+          Xnix is five instructions and a hint that give the graph to the CPU. A store path can
+          call what it references and nothing else. Below, the 2024 xz backdoor runs against it.
+        </p>
+        <p class="actions">
+          <a class="button" href="#playground">Run the backdoor in this tab</a>
+          <code class="shell">nix run github:fzakaria/xnix</code>
+        </p>
+      </section>
+
+      <section id="playground" class="playground" aria-labelledby="playground-title">
+        <div class="section-head">
+          <h2 id="playground-title">Playground</h2>
+          <p>
+            A toy <code>sshd</code> and its libraries, booted on a RISC-V machine inside this page.
+            <code>sshd</code> uses <code>libsystemd</code>, which uses <code>liblzma</code>, which
+            in release 5.6.1 carries a backdoor.
+          </p>
+        </div>
+
+        <div class="scenarios" role="tablist" aria-label="Scenario" id="scenarios"></div>
+        <p class="scenario-summary" id="scenario-summary"></p>
+
+        <div class="controls">
+          <button type="button" id="run" class="primary">Run</button>
+          <button type="button" id="step">Step</button>
+          <button type="button" id="finish">Skip to end</button>
+          <button type="button" id="reset">Reset</button>
+          <span class="status" id="status" aria-live="polite"></span>
+        </div>
+
+        <div class="bench">
+          <div class="pane pane-graph">
+            <h3>The closure <span class="hint">an arrow is a reference</span></h3>
+            <svg id="graph" role="img" aria-label="The closure of the root store path"></svg>
+            <p class="stack" id="stack"></p>
+          </div>
+
+          <div class="pane pane-events">
+            <h3>Crossings <span class="hint" id="event-count"></span></h3>
+            <ol id="events" class="events"></ol>
+          </div>
+
+          <div class="pane pane-console">
+            <h3>Console <span class="hint">the machine's UART</span></h3>
+            <pre id="console" class="console" aria-live="off"></pre>
+          </div>
+
+          <div class="pane pane-code">
+            <div class="code-head">
+              <h3>Source and instructions</h3>
+              <div class="tabs" role="tablist" aria-label="Store path" id="path-tabs"></div>
+            </div>
+            <p class="path-line" id="path-line"></p>
+            <div class="code-split">
+              <div class="code-col">
+                <div class="tabs small" role="tablist" aria-label="Source file" id="file-tabs"></div>
+                <pre id="source" class="code"></pre>
+              </div>
+              <div class="code-col">
+                <p class="col-label">
+                  <code>objdump -d</code>, from the patched binutils
+                </p>
+                <pre id="asm" class="code asm"></pre>
+              </div>
+            </div>
+            <div class="tables" id="tables"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="instructions" class="prose-section">
+        <div class="section-head">
+          <h2>Five instructions and a hint</h2>
+          <p>
+            The new instructions live in the two major opcodes RISC-V sets aside for vendors,
+            <code>custom-0</code> and <code>custom-1</code>. The landing pad is a HINT, so a core
+            without Xnix executes it as a no-op.
+          </p>
+        </div>
+
+        <div class="insn">
+          <div class="insn-text">
+            <h3><code>xcall n</code></h3>
+            <p>
+              Call import <code>n</code> of the running store path. The import table is part of the
+              store path's read-only, hashed image, and entry <code>n</code> is a pair: which
+              reference, and the offset in it. The CPU pushes the return address and the
+              callee-saved registers onto a stack user mode cannot see, switches to the callee,
+              and jumps. If the target is not an <code>xentry</code>, it traps.
+            </p>
+          </div>
+          <div class="bits" aria-label="Encoding of xcall">
+            <span style="--span: 20" data-range="31‥12">n</span>
+            <span style="--span: 5" data-range="11‥7">00000</span>
+            <span style="--span: 7" data-range="6‥0">0001011</span>
+          </div>
+        </div>
+
+        <div class="insn">
+          <div class="insn-text">
+            <h3><code>xtail n</code></h3>
+            <p>
+              The same call, returning to <code>ra</code>, not to the next instruction. An import
+              stub is this one instruction: everything a PLT entry and a GOT slot used to be.
+            </p>
+          </div>
+          <div class="bits" aria-label="Encoding of xtail">
+            <span style="--span: 20" data-range="31‥12">n</span>
+            <span style="--span: 5" data-range="11‥7">00001</span>
+            <span style="--span: 7" data-range="6‥0">0001011</span>
+          </div>
+        </div>
+
+        <div class="insn">
+          <div class="insn-text">
+            <h3><code>xret</code></h3>
+            <p>
+              Return to the store path that called. The CPU pops its own stack: the callee never
+              held the return address, so it cannot change it, and the caller's saved registers
+              come back as they were.
+            </p>
+          </div>
+          <div class="bits" aria-label="Encoding of xret">
+            <span style="--span: 7" data-range="31‥25">0000000</span>
+            <span style="--span: 5" data-range="24‥20">00000</span>
+            <span style="--span: 5" data-range="19‥15">00000</span>
+            <span style="--span: 3" data-range="14‥12">000</span>
+            <span style="--span: 5" data-range="11‥7">00000</span>
+            <span style="--span: 7" data-range="6‥0">0101011</span>
+          </div>
+        </div>
+
+        <div class="insn">
+          <div class="insn-text">
+            <h3><code>xlend rs1, rs2</code> and <code>xlendw rs1, rs2</code></h3>
+            <p>
+              Lend <code>rs2</code> bytes at <code>rs1</code> to the next callee, read-only or
+              writable, until it returns. A callee can touch its own image, the stack below its
+              caller, and what it was lent. A store path can only lend what it can itself touch.
+            </p>
+          </div>
+          <div class="bits" aria-label="Encoding of xlend and xlendw">
+            <span style="--span: 7" data-range="31‥25">000000w</span>
+            <span style="--span: 5" data-range="24‥20">rs2</span>
+            <span style="--span: 5" data-range="19‥15">rs1</span>
+            <span style="--span: 3" data-range="14‥12">001</span>
+            <span style="--span: 5" data-range="11‥7">00000</span>
+            <span style="--span: 7" data-range="6‥0">0101011</span>
+          </div>
+        </div>
+
+        <div class="insn">
+          <div class="insn-text">
+            <h3><code>xentry</code></h3>
+            <p>
+              The only instruction an <code>xcall</code> may land on. A store path decides what
+              others can call by where it puts these. The encoding is
+              <code>slti x0, x0, 0x649</code>, one of the HINTs RISC-V designates for custom use.
+            </p>
+          </div>
+          <div class="bits" aria-label="Encoding of xentry">
+            <span style="--span: 12" data-range="31‥20">0x649</span>
+            <span style="--span: 5" data-range="19‥15">00000</span>
+            <span style="--span: 3" data-range="14‥12">010</span>
+            <span style="--span: 5" data-range="11‥7">00000</span>
+            <span style="--span: 7" data-range="6‥0">0010011</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="rules" class="prose-section">
+        <div class="section-head">
+          <h2>Three rules the hardware now keeps</h2>
+        </div>
+        <div class="rules">
+          <article>
+            <h3>A call names a hash</h3>
+            <p>
+              A reference is the SHA-256 of the image it points at, so the offset of every symbol
+              in it is fixed when the caller is built. There is no symbol lookup at startup, no
+              relocation, and no table of pointers for anyone to rewrite. Code pages are never
+              written, so every process maps the same ones.
+            </p>
+          </article>
+          <article>
+            <h3>The dependency graph is the privilege graph</h3>
+            <p>
+              A store path reaches its references and nothing else. System calls are imports of
+              the kernel's store path, so a library that does not reference the kernel cannot make
+              one, and <code>ecall</code> is always a fault.
+            </p>
+          </article>
+          <article>
+            <h3>Executable means measured</h3>
+            <p>
+              The hash of a root covers the hashes of its references, and theirs in turn. One
+              32-byte value names every byte the machine will run, and a closure with a changed
+              byte does not boot.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <section class="prose-section">
+        <div class="section-head">
+          <h2>What is running in this tab</h2>
+        </div>
+        <div class="columns">
+          <p>
+            No silicon implements Xnix. Every RISC-V core does trap on an instruction it does not
+            know, into machine mode, and that is enough: a small monitor in machine mode decodes
+            the instruction and does what a core with the extension would do, with the standard
+            physical memory protection registers standing in for the memory rule.
+          </p>
+          <p>
+            The machine on this page is a 7 KB RV64 interpreter compiled to WebAssembly. It boots
+            the same monitor and the same closures as <code>nix run github:fzakaria/xnix</code>,
+            which uses stock QEMU, and the test suite requires both to print the same bytes. The
+            toolchain is nixpkgs' binutils with one patch.
+          </p>
+        </div>
+        <p class="links">
+          <a href="https://github.com/fzakaria/xnix">Source</a>
+          <a href="https://github.com/fzakaria/xnix/blob/main/docs/spec.md">Specification</a>
+          <a href="https://github.com/fzakaria/xnix/blob/main/docs/design.md">Design notes and prior art</a>
+          <a href="https://fzakaria.com/talks/#pub-dissertation">The thesis this continues</a>
+        </p>
+      </section>
+    </main>
+
+    <footer class="colophon">
+      <p>
+        MIT licensed. By <a href="https://fzakaria.com">Farid Zakaria</a>. Not affiliated with
+        RISC-V International or the NixOS Foundation.
+      </p>
+    </footer>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

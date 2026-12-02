@@ -48,6 +48,28 @@
       # A second, much smaller machine than QEMU, which also runs in a browser.
       emu = import ./nix/emu.nix { inherit pkgs; };
 
+      # The static site, with a playground that boots every scenario in the page.
+      site = import ./nix/site.nix {
+        inherit
+          pkgs
+          toolchain
+          xnix-ld
+          monitor
+          ;
+        emu-wasm = emu.wasm;
+        scenarios =
+          lib.mapAttrs (name: closure: {
+            closure = scenarios.${name};
+            inherit (closure) storePaths;
+          }) demo.closures
+          // {
+            tampered = {
+              closure = scenarios.tampered;
+              inherit (demo.closures.demo) storePaths;
+            };
+          };
+      };
+
       # Wrap a derivation as a `nix run` app.
       app = program: {
         type = "app";
@@ -56,7 +78,12 @@
     in
     {
       packages.${system} = {
-        inherit binutils xnix-ld monitor;
+        inherit
+          binutils
+          xnix-ld
+          monitor
+          site
+          ;
         emu = emu.native;
         emu-wasm = emu.wasm;
         default = runners.demo;
@@ -66,6 +93,9 @@
       # `nix run .#demo`, `.#clean`, `.#pwned` and `.#tampered` boot a scenario on QEMU.
       apps.${system} = lib.mapAttrs (_: app) runners // {
         default = app runners.demo;
+
+        # Serve the site at http://localhost:8000 (`nix run .#serve`).
+        serve = app (import ./nix/serve.nix { inherit pkgs site; });
       };
 
       # Each scenario boots on QEMU and prints what tests/<name>.expect says.
