@@ -10,6 +10,7 @@ let
     "emu_ram"
     "emu_run"
     "emu_last_report"
+    "emu_regs"
   ];
 in
 {

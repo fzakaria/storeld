@@ -20,6 +20,7 @@ The format is documented in include/xnix/image.h.
 
 import argparse
 import hashlib
+import json
 import struct
 import subprocess
 import sys
@@ -344,8 +345,29 @@ def short_hash(digest: bytes) -> str:
     return digest.hex()[:12]
 
 
+def image_as_json(image: Image) -> dict:
+    """An image as the JSON that `audit --json` prints."""
+    return {
+        "path": image.name,
+        "kind": image.kind.name.lower().replace("_", "-"),
+        "sha256": image.hash.hex(),
+        "roSize": image.ro_size,
+        "memSize": image.mem_size,
+        "entry": image.entry,
+        "refs": [{"sha256": ref.hash.hex(), "path": ref.path} for ref in image.refs],
+        "imports": [{"slot": imported.slot, "offset": imported.offset, "name": imported.name}
+                    for imported in image.imports],
+        "exports": [{"offset": export.offset, "name": export.name} for export in image.exports],
+    }
+
+
 def command_audit(args: argparse.Namespace) -> None:
     images = [read_image(path) for path in args.images]
+    if args.json:
+        json.dump([image_as_json(image) for image in images], sys.stdout, indent=2)
+        print()
+        return
+
     for image in images:
         print(f"{image.name}")
         print(f"  sha256   {image.hash.hex()}")
@@ -430,6 +452,7 @@ def main() -> None:
     check.set_defaults(run=command_check)
 
     audit = commands.add_parser("audit", help="print what images reference and import")
+    audit.add_argument("--json", action="store_true", help="print JSON instead of text")
     audit.add_argument("images", type=Path, nargs="+")
     audit.set_defaults(run=command_audit)
 

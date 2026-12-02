@@ -117,6 +117,12 @@ pkgs.stdenvNoCC.mkDerivation {
   dontFixup = true;
 
   passthru = {
-    inherit image references;
+    inherit
+      image
+      references
+      srcs
+      headers
+      kind
+      ;
   };
 }

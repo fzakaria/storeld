@@ -132,6 +132,8 @@ uint8_t *emu_ram(void) { return ram; }
 
 const struct emu_report *emu_last_report(void) { return &report; }
 
+const uint64_t *emu_regs(void) { return m.x; }
+
 void emu_reset(void) {
   struct machine zero = {0};
   struct emu_report no_report = {0};

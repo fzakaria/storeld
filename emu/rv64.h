@@ -62,4 +62,7 @@ enum emu_event emu_run(uint64_t budget);
 
 const struct emu_report *emu_last_report(void);
 
+/* The 32 integer registers, to look at between calls of emu_run. */
+const uint64_t *emu_regs(void);
+
 #endif

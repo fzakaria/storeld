@@ -92,7 +92,7 @@ let
   # The same sources as one store path: one address space, one set of
   # permissions, and a writable table between sshd and libcrypto.
   legacy = mkStorePath {
-    name = "openssh-9.7p1-with-everything";
+    name = "openssh-monolith";
     srcs = [
       ../demo/sshd/sshd.c
       ../demo/legacy/verify.c
