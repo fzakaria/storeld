@@ -46,7 +46,7 @@
       # The file to boot for each scenario.
       scenarios = lib.mapAttrs (_: closure: "${closure}/closure.img") demo.closures // {
         tampered = "${tampered}/closure.img";
-        probe = "${probe}/closure.img";
+        probe = "${probe.closure}/closure.img";
       };
 
       run = import ./nix/run.nix { inherit pkgs monitor; };
@@ -132,17 +132,28 @@
 
       # Each scenario boots on QEMU and prints what tests/<name>.expect says.
       # The small machine then has to print the same bytes QEMU did.
-      checks.${system} = lib.mapAttrs (
-        name: runner:
-        pkgs.runCommand "check-${name}" { } ''
-          ${lib.getExe runner} > qemu.txt || true
-          cat qemu.txt
-          ${pkgs.runtimeShell} ${./tests/check.sh} qemu.txt ${./tests + "/${name}.expect"}
+      checks.${system} =
+        lib.mapAttrs (
+          name: runner:
+          pkgs.runCommand "check-${name}" { } ''
+            ${lib.getExe runner} > qemu.txt || true
+            cat qemu.txt
+            ${pkgs.runtimeShell} ${./tests/check.sh} qemu.txt ${./tests + "/${name}.expect"}
 
-          ${lib.getExe emu.native} ${monitor}/monitor.bin ${scenarios.${name}} > emu.txt || true
-          diff qemu.txt emu.txt
-          touch $out
-        ''
-      ) runners;
+            ${lib.getExe emu.native} ${monitor}/monitor.bin ${scenarios.${name}} > emu.txt || true
+            diff qemu.txt emu.txt
+            touch $out
+          ''
+        ) runners
+        // {
+          # Importing shared code from a reference that is not trusted fails the build.
+          untrusted =
+            pkgs.runCommand "check-untrusted" { failed = pkgs.testers.testBuildFailure probe.untrusting; }
+              ''
+                grep -F "their reference is not trusted" $failed/testBuildFailure.log
+                touch $out
+              '';
+        };
+
     };
 }

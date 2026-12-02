@@ -22,16 +22,32 @@ let
     headers = [ ../tests/probe/keeper.h ];
   };
 
-  probe = mkStorePath {
-    name = "probe";
-    srcs = [ ../tests/probe/probe.c ];
-    references = [
-      libc
-      keeper
-    ];
-    trusts = [ keeper ];
-    exports = [ "main" ];
-    entry = "main";
-  };
+  # The root, which imports shared code from the keeper. Whether the
+  # root says it trusts the keeper is the difference between a build
+  # and a refusal.
+  mkProbe =
+    { name, trusts }:
+    mkStorePath {
+      inherit name trusts;
+      srcs = [ ../tests/probe/probe.c ];
+      references = [
+        libc
+        keeper
+      ];
+      exports = [ "main" ];
+      entry = "main";
+    };
 in
-mkClosure probe
+{
+  closure = mkClosure (mkProbe {
+    name = "probe";
+    trusts = [ keeper ];
+  });
+
+  # xnix-ld has to refuse this one: the keeper's shared code would run
+  # as a store path that never said the keeper may.
+  untrusting = mkProbe {
+    name = "probe-untrusting";
+    trusts = [ ];
+  };
+}
