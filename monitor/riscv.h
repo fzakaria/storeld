@@ -4,15 +4,14 @@
 
 #include <stdint.h>
 
-#define CSR_READ(csr)                                                          \
-  ({                                                                           \
-    unsigned long value_;                                                      \
-    __asm__ volatile("csrr %0, " #csr : "=r"(value_));                         \
-    value_;                                                                    \
+#define CSR_READ(csr)                                                                              \
+  ({                                                                                               \
+    unsigned long value_;                                                                          \
+    __asm__ volatile("csrr %0, " #csr : "=r"(value_));                                             \
+    value_;                                                                                        \
   })
 
-#define CSR_WRITE(csr, value)                                                  \
-  __asm__ volatile("csrw " #csr ", %0" : : "r"((unsigned long)(value)))
+#define CSR_WRITE(csr, value) __asm__ volatile("csrw " #csr ", %0" : : "r"((unsigned long)(value)))
 
 /* mstatus.MPP, the privilege mode that mret returns to. Zero is user mode. */
 #define MSTATUS_MPP_MASK (3ul << 11)

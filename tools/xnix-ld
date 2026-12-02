@@ -52,7 +52,13 @@ EXPORT_PREFIX = "__xexport_"
 # never patched at load time, so an object with one cannot be linked.
 ABSOLUTE_RELOCATIONS = {"R_RISCV_32", "R_RISCV_64"}
 # The sections of an object that end up in an image.
-LOADED_SECTION_PREFIXES = (".rela.text", ".rela.rodata", ".rela.data", ".rela.sdata", ".rela.srodata")
+LOADED_SECTION_PREFIXES = (
+    ".rela.text",
+    ".rela.rodata",
+    ".rela.data",
+    ".rela.sdata",
+    ".rela.srodata",
+)
 
 
 class Kind(IntEnum):
@@ -118,13 +124,33 @@ def parse_image(data: bytes) -> Image:
     if len(data) < HEADER.size:
         raise ValueError("shorter than an image header")
 
-    (magic, kind, file_size, mem_size, ro_size, entry, nrefs, refs_off, nimports,
-     imports_off, nexports, exports_off, name_off) = HEADER.unpack_from(data)
+    (
+        magic,
+        kind,
+        file_size,
+        mem_size,
+        ro_size,
+        entry,
+        nrefs,
+        refs_off,
+        nimports,
+        imports_off,
+        nexports,
+        exports_off,
+        name_off,
+    ) = HEADER.unpack_from(data)
     if magic != IMAGE_MAGIC:
         raise ValueError("not an Xnix image")
 
-    image = Image(data=data, kind=Kind(kind), file_size=file_size, mem_size=mem_size,
-                  ro_size=ro_size, entry=entry, name=string_at(data, name_off))
+    image = Image(
+        data=data,
+        kind=Kind(kind),
+        file_size=file_size,
+        mem_size=mem_size,
+        ro_size=ro_size,
+        entry=entry,
+        name=string_at(data, name_off),
+    )
 
     for i in range(nrefs):
         digest, path_off = REF.unpack_from(data, refs_off + i * REF.size)
@@ -152,8 +178,9 @@ def nm_symbols(nm: str, objects: list[Path], flag: str) -> set[str]:
     """The symbol names nm prints for objects under flag."""
     if not objects:
         return set()
-    output = subprocess.run([nm, flag, "--format=posix", *map(str, objects)],
-                            check=True, capture_output=True, text=True).stdout
+    output = subprocess.run(
+        [nm, flag, "--format=posix", *map(str, objects)], check=True, capture_output=True, text=True
+    ).stdout
     symbols = set()
     for line in output.splitlines():
         # A line that names the object ends in a colon; the rest start with a symbol.
@@ -205,8 +232,15 @@ class Strings:
         return lines
 
 
-def glue_assembly(name: str, kind: Kind, refs: list[Image], imports: list[Import],
-                  exports: list[str], syscalls: dict[str, int], entry: str | None) -> str:
+def glue_assembly(
+    name: str,
+    kind: Kind,
+    refs: list[Image],
+    imports: list[Import],
+    exports: list[str],
+    syscalls: dict[str, int],
+    entry: str | None,
+) -> str:
     """The assembly of one store path's header, import stubs and export thunks.
 
     The image is linked at address 0, so the value of a symbol is the
@@ -243,16 +277,21 @@ def glue_assembly(name: str, kind: Kind, refs: list[Image], imports: list[Import
     lines += ["", ".Lxnix_refs:"]
     for slot, ref in enumerate(refs):
         digest = ", ".join(f"0x{byte:02x}" for byte in ref.hash)
-        lines += [f"    # slot {slot}: {ref.name}", f"    .byte {digest}",
-                  f"    .4byte {strings.label(ref.name)}"]
+        lines += [
+            f"    # slot {slot}: {ref.name}",
+            f"    .byte {digest}",
+            f"    .4byte {strings.label(ref.name)}",
+        ]
 
     # Imports: a callee as (slot, offset). Both numbers are final.
     lines += ["", ".Lxnix_imports:"]
     for index, imported in enumerate(imports):
-        lines += [f"    # import {index}: {imported.name}",
-                  f"    .2byte {imported.slot}, 0",
-                  f"    .4byte 0x{imported.offset:x}",
-                  f"    .4byte {strings.label(imported.name)}"]
+        lines += [
+            f"    # import {index}: {imported.name}",
+            f"    .2byte {imported.slot}, 0",
+            f"    .4byte 0x{imported.offset:x}",
+            f"    .4byte {strings.label(imported.name)}",
+        ]
 
     # Exports: for the store paths that will be built against this one.
     lines += ["", ".Lxnix_exports:"]
@@ -267,16 +306,26 @@ def glue_assembly(name: str, kind: Kind, refs: list[Image], imports: list[Import
     # is the whole of what a PLT entry and a GOT slot used to be.
     lines += ["", '    .section .text.xnix.imports, "ax", @progbits']
     for index, imported in enumerate(imports):
-        lines += ["    .balign 4", f"    .globl {imported.name}",
-                  f"    .type {imported.name}, @function", f"{imported.name}:",
-                  f"    xtail {index}"]
+        lines += [
+            "    .balign 4",
+            f"    .globl {imported.name}",
+            f"    .type {imported.name}, @function",
+            f"{imported.name}:",
+            f"    xtail {index}",
+        ]
 
     # One thunk per export. xentry is where an xcall may land, and xret
     # is the only way back to the caller.
     lines += ["", '    .section .text.xnix.exports, "ax", @progbits']
     for symbol in exports:
-        lines += ["    .balign 4", f"    .globl {EXPORT_PREFIX}{symbol}",
-                  f"{EXPORT_PREFIX}{symbol}:", "    xentry", f"    call {symbol}", "    xret"]
+        lines += [
+            "    .balign 4",
+            f"    .globl {EXPORT_PREFIX}{symbol}",
+            f"{EXPORT_PREFIX}{symbol}:",
+            "    xentry",
+            f"    call {symbol}",
+            "    xret",
+        ]
 
     return "\n".join(lines) + "\n"
 
@@ -300,8 +349,9 @@ def command_glue(args: argparse.Namespace) -> None:
         symbol, _, number = item.partition("=")
         syscalls[symbol] = int(number)
 
-    args.output.write_text(glue_assembly(args.name, kind, refs, imports, args.export,
-                                         syscalls, args.entry))
+    args.output.write_text(
+        glue_assembly(args.name, kind, refs, imports, args.export, syscalls, args.entry)
+    )
 
 
 def command_seal(args: argparse.Namespace) -> None:
@@ -321,8 +371,12 @@ def command_seal(args: argparse.Namespace) -> None:
 
 
 def command_check(args: argparse.Namespace) -> None:
-    output = subprocess.run([args.readelf, "--relocs", "--wide", *map(str, args.objects)],
-                            check=True, capture_output=True, text=True).stdout
+    output = subprocess.run(
+        [args.readelf, "--relocs", "--wide", *map(str, args.objects)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
     section = ""
     offenders = []
     for line in output.splitlines():
@@ -337,8 +391,10 @@ def command_check(args: argparse.Namespace) -> None:
 
     if offenders:
         listing = "\n  ".join(offenders)
-        sys.exit("xnix-ld: these relocations need an address fixed up at load time,\n"
-                 "and an image is never patched (is a pointer stored in a global?):\n  " + listing)
+        sys.exit(
+            "xnix-ld: these relocations need an address fixed up at load time,\n"
+            "and an image is never patched (is a pointer stored in a global?):\n  " + listing
+        )
 
 
 def short_hash(digest: bytes) -> str:
@@ -355,8 +411,10 @@ def image_as_json(image: Image) -> dict:
         "memSize": image.mem_size,
         "entry": image.entry,
         "refs": [{"sha256": ref.hash.hex(), "path": ref.path} for ref in image.refs],
-        "imports": [{"slot": imported.slot, "offset": imported.offset, "name": imported.name}
-                    for imported in image.imports],
+        "imports": [
+            {"slot": imported.slot, "offset": imported.offset, "name": imported.name}
+            for imported in image.imports
+        ],
         "exports": [{"offset": export.offset, "name": export.name} for export in image.exports],
     }
 
@@ -371,8 +429,10 @@ def command_audit(args: argparse.Namespace) -> None:
     for image in images:
         print(f"{image.name}")
         print(f"  sha256   {image.hash.hex()}")
-        print(f"  size     {image.ro_size} bytes of code and constants, "
-              f"{image.mem_size - image.ro_size} of data")
+        print(
+            f"  size     {image.ro_size} bytes of code and constants, "
+            f"{image.mem_size - image.ro_size} of data"
+        )
 
         if not image.refs:
             print("  references nothing")
@@ -383,8 +443,10 @@ def command_audit(args: argparse.Namespace) -> None:
             print("  imports nothing")
         for index, imported in enumerate(image.imports):
             callee = image.refs[imported.slot].path
-            print(f"  import {index:<3} {imported.name:<16} = slot {imported.slot} + "
-                  f"0x{imported.offset:x}  ({callee})")
+            print(
+                f"  import {index:<3} {imported.name:<16} = slot {imported.slot} + "
+                f"0x{imported.offset:x}  ({callee})"
+            )
 
         for export in image.exports:
             print(f"  export   {export.name:<16} @ 0x{export.offset:x}")
@@ -407,8 +469,10 @@ def command_closure(args: argparse.Namespace) -> None:
                 continue
             seen.add(ref.hash)
             if ref.hash not in candidates:
-                sys.exit(f"xnix-ld: {image.name} references {ref.path}\n"
-                         f"  as sha256:{ref.hash.hex()}, and no image given has that hash")
+                sys.exit(
+                    f"xnix-ld: {image.name} references {ref.path}\n"
+                    f"  as sha256:{ref.hash.hex()}, and no image given has that hash"
+                )
             ordered.append(candidates[ref.hash])
 
     # The kernel comes with the machine, so a closure does not carry one.
@@ -430,11 +494,21 @@ def main() -> None:
     glue = commands.add_parser("glue", help="write header, stubs and thunks as assembly")
     glue.add_argument("--name", required=True, help="the store path being built")
     glue.add_argument("--kind", choices=["store-path", "kernel"], default="store-path")
-    glue.add_argument("--ref", type=Path, action="append", default=[],
-                      help="image of a reference; slot numbers follow the order given")
+    glue.add_argument(
+        "--ref",
+        type=Path,
+        action="append",
+        default=[],
+        help="image of a reference; slot numbers follow the order given",
+    )
     glue.add_argument("--export", action="append", default=[], help="function to export")
-    glue.add_argument("--syscall", action="append", default=[], metavar="NAME=NUMBER",
-                      help="system call a kernel image exports")
+    glue.add_argument(
+        "--syscall",
+        action="append",
+        default=[],
+        metavar="NAME=NUMBER",
+        help="system call a kernel image exports",
+    )
     glue.add_argument("--entry", help="exported function that starts a root image")
     glue.add_argument("--nm", default="nm")
     glue.add_argument("-o", "--output", type=Path, required=True)
@@ -458,8 +532,13 @@ def main() -> None:
 
     closure = commands.add_parser("closure", help="pack a root and its references")
     closure.add_argument("--root", type=Path, required=True)
-    closure.add_argument("--image", type=Path, action="append", default=[],
-                         help="image that a reference may resolve to")
+    closure.add_argument(
+        "--image",
+        type=Path,
+        action="append",
+        default=[],
+        help="image that a reference may resolve to",
+    )
     closure.add_argument("-o", "--output", type=Path, required=True)
     closure.set_defaults(run=command_closure)
 

@@ -94,8 +94,33 @@
       apps.${system} = lib.mapAttrs (_: app) runners // {
         default = app runners.demo;
 
+        # Print what every store path of the demo references and imports (`nix run .#audit`).
+        audit = app (
+          pkgs.writeShellApplication {
+            name = "audit";
+            text = ''
+              exec ${lib.getExe xnix-ld} audit ${
+                lib.concatMapStringsSep " " (path: "${path}/${path.image}") demo.closures.demo.storePaths
+              }
+            '';
+          }
+        );
+
         # Serve the site at http://localhost:8000 (`nix run .#serve`).
         serve = app (import ./nix/serve.nix { inherit pkgs site; });
+      };
+
+      formatter.${system} = import ./nix/formatter.nix { inherit pkgs; };
+
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [
+          binutils
+          toolchain.clang
+          xnix-ld
+          emu.native
+          pkgs.qemu
+          pkgs.python3
+        ];
       };
 
       # Each scenario boots on QEMU and prints what tests/<name>.expect says.

@@ -7,6 +7,7 @@ The image is found in the closure by its bytes. The byte changed is
 the first instruction after the xentry of the image's first export,
 where a patch to the export's behaviour would start.
 """
+
 import struct
 import sys
 from pathlib import Path

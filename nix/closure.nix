@@ -7,8 +7,7 @@ let
   inherit (pkgs) lib;
 
   # Every store path reachable from the root through references.
-  closure =
-    path: [ path ] ++ lib.concatMap closure path.references;
+  closure = path: [ path ] ++ lib.concatMap closure path.references;
   images = lib.unique (map (path: "${path}/${path.image}") (closure root));
 in
 pkgs.runCommand "${root.name}-closure"

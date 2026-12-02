@@ -31,12 +31,12 @@
         <h1>Your CPU has never heard of <code>/nix/store</code>.</h1>
         <p class="lede">
           Nix knows, for every package, exactly which other packages it can reach. That graph is
-          checked when the package is built and thrown away when it runs: one address space, one
-          set of permissions, and a writable table of function pointers between every library.
+          checked when the package is built and thrown away when it runs: one address space, one set
+          of permissions, and a writable table of function pointers between every library.
         </p>
         <p class="lede">
-          Xnix is five instructions and a hint that give the graph to the CPU. A store path can
-          call what it references and nothing else. Below, the 2024 xz backdoor runs against it.
+          Xnix is five instructions and a hint that give the graph to the CPU. A store path can call
+          what it references and nothing else. Below, the 2024 xz backdoor runs against it.
         </p>
         <p class="actions">
           <a class="button" href="#playground">Run the backdoor in this tab</a>
@@ -90,13 +90,16 @@
             <p class="path-line" id="path-line"></p>
             <div class="code-split">
               <div class="code-col">
-                <div class="tabs small" role="tablist" aria-label="Source file" id="file-tabs"></div>
+                <div
+                  class="tabs small"
+                  role="tablist"
+                  aria-label="Source file"
+                  id="file-tabs"
+                ></div>
                 <pre id="source" class="code"></pre>
               </div>
               <div class="code-col">
-                <p class="col-label">
-                  <code>objdump -d</code>, from the patched binutils
-                </p>
+                <p class="col-label"><code>objdump -d</code>, from the patched binutils</p>
                 <pre id="asm" class="code asm"></pre>
               </div>
             </div>
@@ -122,8 +125,8 @@
               Call import <code>n</code> of the running store path. The import table is part of the
               store path's read-only, hashed image, and entry <code>n</code> is a pair: which
               reference, and the offset in it. The CPU pushes the return address and the
-              callee-saved registers onto a stack user mode cannot see, switches to the callee,
-              and jumps. If the target is not an <code>xentry</code>, it traps.
+              callee-saved registers onto a stack user mode cannot see, switches to the callee, and
+              jumps. If the target is not an <code>xentry</code>, it traps.
             </p>
           </div>
           <div class="bits" aria-label="Encoding of xcall">
@@ -153,8 +156,8 @@
             <h3><code>xret</code></h3>
             <p>
               Return to the store path that called. The CPU pops its own stack: the callee never
-              held the return address, so it cannot change it, and the caller's saved registers
-              come back as they were.
+              held the return address, so it cannot change it, and the caller's saved registers come
+              back as they were.
             </p>
           </div>
           <div class="bits" aria-label="Encoding of xret">
@@ -213,8 +216,8 @@
           <article>
             <h3>A call names a hash</h3>
             <p>
-              A reference is the SHA-256 of the image it points at, so the offset of every symbol
-              in it is fixed when the caller is built. There is no symbol lookup at startup, no
+              A reference is the SHA-256 of the image it points at, so the offset of every symbol in
+              it is fixed when the caller is built. There is no symbol lookup at startup, no
               relocation, and no table of pointers for anyone to rewrite. Code pages are never
               written, so every process maps the same ones.
             </p>
@@ -222,17 +225,17 @@
           <article>
             <h3>The dependency graph is the privilege graph</h3>
             <p>
-              A store path reaches its references and nothing else. System calls are imports of
-              the kernel's store path, so a library that does not reference the kernel cannot make
-              one, and <code>ecall</code> is always a fault.
+              A store path reaches its references and nothing else. System calls are imports of the
+              kernel's store path, so a library that does not reference the kernel cannot make one,
+              and <code>ecall</code> is always a fault.
             </p>
           </article>
           <article>
             <h3>Executable means measured</h3>
             <p>
               The hash of a root covers the hashes of its references, and theirs in turn. One
-              32-byte value names every byte the machine will run, and a closure with a changed
-              byte does not boot.
+              32-byte value names every byte the machine will run, and a closure with a changed byte
+              does not boot.
             </p>
           </article>
         </div>
@@ -245,9 +248,9 @@
         <div class="columns">
           <p>
             No silicon implements Xnix. Every RISC-V core does trap on an instruction it does not
-            know, into machine mode, and that is enough: a small monitor in machine mode decodes
-            the instruction and does what a core with the extension would do, with the standard
-            physical memory protection registers standing in for the memory rule.
+            know, into machine mode, and that is enough: a small monitor in machine mode decodes the
+            instruction and does what a core with the extension would do, with the standard physical
+            memory protection registers standing in for the memory rule.
           </p>
           <p>
             The machine on this page is a 7 KB RV64 interpreter compiled to WebAssembly. It boots
@@ -259,7 +262,9 @@
         <p class="links">
           <a href="https://github.com/fzakaria/xnix">Source</a>
           <a href="https://github.com/fzakaria/xnix/blob/main/docs/spec.md">Specification</a>
-          <a href="https://github.com/fzakaria/xnix/blob/main/docs/design.md">Design notes and prior art</a>
+          <a href="https://github.com/fzakaria/xnix/blob/main/docs/design.md"
+            >Design notes and prior art</a
+          >
           <a href="https://fzakaria.com/talks/#pub-dissertation">The thesis this continues</a>
         </p>
       </section>

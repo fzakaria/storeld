@@ -533,7 +533,8 @@ static int arithmetic_32(unsigned funct3, unsigned funct7, uint64_t a, uint64_t 
 
   switch (funct3) {
   case 0:
-    *result = (uint64_t)(int64_t)(int32_t)(funct7 == FUNCT7_ALT ? ua - (uint32_t)b : ua + (uint32_t)b);
+    *result =
+        (uint64_t)(int64_t)(int32_t)(funct7 == FUNCT7_ALT ? ua - (uint32_t)b : ua + (uint32_t)b);
     return 1;
   case 1:
     *result = (uint64_t)(int64_t)(int32_t)(ua << shift);

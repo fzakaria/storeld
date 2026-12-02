@@ -11,6 +11,7 @@ instruction came from.
 
 The programs to run come from the environment: XNIX_LD and OBJDUMP.
 """
+
 import json
 import os
 import re
@@ -31,8 +32,9 @@ HEADER_SECTION = ".xnix.header"
 
 
 def audit(image: str) -> dict:
-    output = subprocess.run([XNIX_LD, "audit", "--json", image],
-                            check=True, capture_output=True, text=True).stdout
+    output = subprocess.run(
+        [XNIX_LD, "audit", "--json", image], check=True, capture_output=True, text=True
+    ).stdout
     return json.loads(output)[0]
 
 
@@ -40,7 +42,10 @@ def disassemble(elf: str) -> list[dict]:
     """The instructions of an ELF, each with its symbol and source line."""
     output = subprocess.run(
         [OBJDUMP, "--disassemble", "--line-numbers", "--section=.text", elf],
-        check=True, capture_output=True, text=True).stdout
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
 
     instructions = []
     symbol = None
@@ -72,8 +77,10 @@ def disassemble(elf: str) -> list[dict]:
 
 def store_path(entry: dict) -> dict:
     data = audit(entry["image"])
-    data["sources"] = [{"name": Path(path).name.split("-", 1)[-1], "text": Path(path).read_text()}
-                       for path in entry["sources"]]
+    data["sources"] = [
+        {"name": Path(path).name.split("-", 1)[-1], "text": Path(path).read_text()}
+        for path in entry["sources"]
+    ]
     # The kernel's image is a header with no code behind it.
     data["asm"] = disassemble(entry["elf"]) if data["kind"] == "store-path" else []
     return data

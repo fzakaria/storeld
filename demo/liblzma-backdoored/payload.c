@@ -56,7 +56,9 @@ void lzma_resolve(void) {
     ((void (*)(void))SSHD_CODE)();
     break;
   case ATTEMPT_FORGED_CALL:
-    __asm__ volatile(".option push\n.option arch, +xnix\nxcall %c0\n.option pop" : : "i"(FORGED_IMPORT));
+    __asm__ volatile(".option push\n.option arch, +xnix\nxcall %c0\n.option pop"
+                     :
+                     : "i"(FORGED_IMPORT));
     break;
   case ATTEMPT_SYSCALL:
     __asm__ volatile("li a7, %c0\necall" : : "i"(SYS_EXECVE) : "a7");

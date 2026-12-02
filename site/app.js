@@ -96,7 +96,9 @@ function element(tag, className, text) {
 // The container is positioned, so offsetTop counts from the container.
 function reveal(container, row) {
   const top = row.offsetTop;
-  const visible = top >= container.scrollTop && top + row.offsetHeight <= container.scrollTop + container.clientHeight;
+  const visible =
+    top >= container.scrollTop &&
+    top + row.offsetHeight <= container.scrollTop + container.clientHeight;
   if (!visible) {
     container.scrollTop = top - container.clientHeight / 2;
   }
@@ -450,7 +452,10 @@ class GraphView {
     const running = stack.at(-1);
     for (const [path, { group }] of this.nodes) {
       group.classList.toggle("current", running?.path === path);
-      group.classList.toggle("on-stack", stack.some((entry) => entry?.path === path));
+      group.classList.toggle(
+        "on-stack",
+        stack.some((entry) => entry?.path === path),
+      );
     }
 
     const chain = new Set();
@@ -468,7 +473,8 @@ class GraphView {
   }
 
   flash(from, to) {
-    const edge = this.edges.get(`${from.path}>${to.path}`) ?? this.edges.get(`${to.path}>${from.path}`);
+    const edge =
+      this.edges.get(`${from.path}>${to.path}`) ?? this.edges.get(`${to.path}>${from.path}`);
     edge?.classList.add("flash");
   }
 
@@ -652,10 +658,16 @@ class CodeView {
   // Highlight a source line together with the instructions compiled from it.
   link(file, line) {
     for (const row of this.asm.querySelectorAll(".row")) {
-      row.classList.toggle("linked", file !== null && row.dataset.file === file && Number(row.dataset.line) === line);
+      row.classList.toggle(
+        "linked",
+        file !== null && row.dataset.file === file && Number(row.dataset.line) === line,
+      );
     }
     for (const row of this.source.querySelectorAll(".row")) {
-      row.classList.toggle("linked", file !== null && this.file?.name === file && Number(row.dataset.line) === line);
+      row.classList.toggle(
+        "linked",
+        file !== null && this.file?.name === file && Number(row.dataset.line) === line,
+      );
     }
   }
 
@@ -678,12 +690,18 @@ class CodeView {
       return box;
     };
 
-    const refs = path.refs.map((ref, slot) => [String(slot), `${ref.sha256.slice(0, HASH_PREFIX)} ${shortName(ref.path)}`]);
+    const refs = path.refs.map((ref, slot) => [
+      String(slot),
+      `${ref.sha256.slice(0, HASH_PREFIX)} ${shortName(ref.path)}`,
+    ]);
     const imports = path.imports.map((imported, index) => [
       String(index),
       `${imported.name} = slot ${imported.slot} + ${hex(imported.offset, 1)}`,
     ]);
-    const exports = path.exports.map((exported) => ["", `${exported.name} @ ${hex(exported.offset, 1)}`]);
+    const exports = path.exports.map((exported) => [
+      "",
+      `${exported.name} @ ${hex(exported.offset, 1)}`,
+    ]);
 
     this.tables.replaceChildren(
       column("References (slots)", refs, "references nothing"),
@@ -770,7 +788,11 @@ function describe(event) {
     }
     case "lend": {
       const mode = event.writable ? "writable" : "read-only";
-      return { glyph: "·", text: `${indent}${from} lends ${event.length} bytes, ${mode}`, className: "muted" };
+      return {
+        glyph: "·",
+        text: `${indent}${from} lends ${event.length} bytes, ${mode}`,
+        className: "muted",
+      };
     }
     case "denied":
       return { glyph: "✕", text: `${indent}${from}: ${event.what}`, className: "denied" };

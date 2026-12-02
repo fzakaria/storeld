@@ -69,12 +69,13 @@ int main(int argc, char **argv) {
     /* The console is line buffered, so flush to keep the two streams in order. */
     fflush(stdout);
     if (event == EMU_TRAP) {
-      fprintf(stderr, "[trap   cause %llu pc 0x%llx insn 0x%08x tval 0x%llx]\n",
-              (unsigned long long)report->cause, (unsigned long long)report->pc, report->insn,
-              (unsigned long long)report->tval);
+      fprintf(stderr, "[trap   step %llu cause %llu pc 0x%llx insn 0x%08x tval 0x%llx]\n",
+              (unsigned long long)report->steps, (unsigned long long)report->cause,
+              (unsigned long long)report->pc, report->insn, (unsigned long long)report->tval);
     }
     if (event == EMU_RESUME) {
-      fprintf(stderr, "[resume pc 0x%llx]\n", (unsigned long long)report->resume_pc);
+      fprintf(stderr, "[resume step %llu pc 0x%llx]\n", (unsigned long long)report->steps,
+              (unsigned long long)report->resume_pc);
     }
   }
 

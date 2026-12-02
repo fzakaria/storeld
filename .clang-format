@@ -1,0 +1,7 @@
+# Two-space LLVM style, wide enough for a table of constants.
+BasedOnStyle: LLVM
+ColumnLimit: 100
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+InsertBraces: true
