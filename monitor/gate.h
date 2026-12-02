@@ -1,5 +1,6 @@
 /*
- * The gate: the semantics of xcall, xtail, xret, xlend and xlendw.
+ * The gate: the semantics of xcall, xtail, xret, xlend, xlendw, xcheck
+ * and xcheckw.
  *
  * This prototype reaches the gate through an illegal-instruction trap,
  * because the core it runs on has never heard of Xnix. The functions
@@ -27,7 +28,7 @@ enum fault {
   FAULT_ILLEGAL,
   /* An xcall whose operand is past the end of the import table. */
   FAULT_IMPORT_RANGE,
-  /* An import that does not land on an xentry. */
+  /* An import that lands on neither an xentry nor an xshare. */
   FAULT_NOT_AN_ENTRY,
   /* An xlend of memory the lender cannot itself touch. */
   FAULT_LEND,
@@ -37,6 +38,12 @@ enum fault {
   FAULT_CALL_DEPTH,
   /* A system call that does not exist, or with memory the caller cannot touch. */
   FAULT_SYSCALL,
+  /* An xcheck of memory the caller did not lend. */
+  FAULT_NOT_LENT,
+  /* An xcall or xtail made by shared code. */
+  FAULT_SHARED_CALL,
+  /* An xcall with sp outside the caller's stack window. */
+  FAULT_STACK,
 };
 
 /* Whether a call returns to the instruction after the call or to ra. */
@@ -48,6 +55,18 @@ void gate_start(const struct store_path *root, struct regs *regs);
 void gate_call(struct regs *regs, uint32_t import_index, enum call_return call_return);
 void gate_return(struct regs *regs);
 void gate_lend(struct regs *regs, uintptr_t base, uintptr_t len, enum lend_access access);
+void gate_check(struct regs *regs, uintptr_t base, uintptr_t len, enum lend_access access);
+
+/* What an access fault at an address turned out to be. */
+enum stack_growth { STACK_GREW, STACK_DID_NOT_GROW };
+
+/*
+ * The running store path is given its stack a step at a time, so that
+ * the gate knows how deep the stack went and can zero that much when
+ * the call ends. An access fault below what has been given so far, and
+ * inside the stack window, is the stack growing: the access is retried.
+ */
+enum stack_growth gate_grow_stack(uintptr_t addr);
 
 /*
  * Report a fault of the running store path. The call that entered the

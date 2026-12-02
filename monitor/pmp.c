@@ -1,6 +1,5 @@
 #include "pmp.h"
 
-#include "layout.h"
 #include "riscv.h"
 
 #define PMP_ENTRIES 16
@@ -85,16 +84,21 @@ static uint64_t pack_cfg(const struct pmp_state *state, unsigned first) {
   return packed;
 }
 
-void pmp_enter(const struct store_path *path, uintptr_t stack_top, const struct lend *lends,
-               unsigned lend_count) {
+void pmp_enter(const struct store_path *path, struct stack_window stack, const struct lend *lends,
+               unsigned lend_count, const struct store_path *shared) {
   struct pmp_state state = {0};
 
   /* The image: text and constants execute, data is written, neither is both. */
   add_range(&state, path->base, store_ro_end(path), PMP_R | PMP_X);
   add_adjacent(&state, store_end(path), PMP_R | PMP_W);
 
-  /* The stack, up to where the caller's frames begin. */
-  add_range(&state, USER_STACK_BASE, stack_top, PMP_R | PMP_W);
+  /* The stack, from as deep as it has grown up to where the caller's frames begin. */
+  add_range(&state, stack.low, stack.top, PMP_R | PMP_W);
+
+  /* Code borrowed for a shared call: its text and constants, and none of its data. */
+  if (shared != 0) {
+    add_range(&state, shared->base, store_ro_end(shared), PMP_R | PMP_X);
+  }
 
   /* What the caller lent for this call. */
   for (unsigned i = 0; i < lend_count; i++) {

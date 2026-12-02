@@ -59,7 +59,7 @@ static void emulate(struct regs *regs, uintptr_t pc) {
     return;
   }
 
-  /* xlend and xlendw differ in one bit, so decode the registers once. */
+  /* The lends and the checks take the same two registers, so decode them once. */
   uintptr_t base = regs->x[(insn >> XNIX_RS1_SHIFT) & XNIX_REG_MASK];
   uintptr_t len = regs->x[(insn >> XNIX_RS2_SHIFT) & XNIX_REG_MASK];
   if ((insn & XNIX_MASK_XLEND) == XNIX_MATCH_XLEND) {
@@ -68,6 +68,14 @@ static void emulate(struct regs *regs, uintptr_t pc) {
   }
   if ((insn & XNIX_MASK_XLENDW) == XNIX_MATCH_XLENDW) {
     gate_lend(regs, base, len, LEND_READ_WRITE);
+    return;
+  }
+  if ((insn & XNIX_MASK_XCHECK) == XNIX_MATCH_XCHECK) {
+    gate_check(regs, base, len, LEND_READ);
+    return;
+  }
+  if ((insn & XNIX_MASK_XCHECKW) == XNIX_MATCH_XCHECKW) {
+    gate_check(regs, base, len, LEND_READ_WRITE);
     return;
   }
 
@@ -95,9 +103,17 @@ void trap(struct regs *regs) {
     emulate(regs, pc);
     return;
   case CAUSE_LOAD_ACCESS:
+    /* A stack that grew is not a fault: the load runs again. */
+    if (gate_grow_stack(addr) == STACK_GREW) {
+      return;
+    }
     gate_fault(regs, FAULT_LOAD, addr);
     return;
   case CAUSE_STORE_ACCESS:
+    /* A stack that grew is not a fault: the store runs again. */
+    if (gate_grow_stack(addr) == STACK_GREW) {
+      return;
+    }
     gate_fault(regs, FAULT_STORE, addr);
     return;
   case CAUSE_FETCH_ACCESS:

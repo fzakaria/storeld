@@ -26,15 +26,22 @@ struct lend {
 
 /*
  * QEMU's virt machine has 16 PMP entries. A store path's image takes
- * three and the stack window two, and a lend takes two.
+ * three, the stack window two, shared code two, and a lend two.
  */
 #define PMP_MAX_LENDS 4
 
+/* The stack user mode may touch right now: [low, top). */
+struct stack_window {
+  uintptr_t low;
+  uintptr_t top;
+};
+
 /*
- * Let user mode reach the image of path, the stack below stack_top,
- * the lends, and nothing else.
+ * Let user mode reach the image of path, the stack window, the lends,
+ * and nothing else. If shared is not null, user mode may also read and
+ * execute the read-only part of shared: the code of a shared call.
  */
-void pmp_enter(const struct store_path *path, uintptr_t stack_top, const struct lend *lends,
-               unsigned lend_count);
+void pmp_enter(const struct store_path *path, struct stack_window stack, const struct lend *lends,
+               unsigned lend_count, const struct store_path *shared);
 
 #endif
