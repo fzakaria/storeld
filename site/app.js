@@ -42,6 +42,8 @@ const RS1_SHIFT = 15;
 const RS2_SHIFT = 20;
 const REG_MASK = 0x1f;
 const REG_BYTES = 8;
+const REG_RA = 1;
+const INSN_SIZE = 4;
 
 // The mnemonics the extension adds, for colouring the disassembly.
 const XNIX_MNEMONICS = new Set(["xcall", "xtail", "xret", "xlend", "xlendw", "xentry"]);
@@ -237,6 +239,7 @@ class Session {
           insn,
           rs1: this.machine.reg((insn >>> RS1_SHIFT) & REG_MASK),
           rs2: this.machine.reg((insn >>> RS2_SHIFT) & REG_MASK),
+          ra: this.machine.reg(REG_RA),
           consoleMark: this.console.length,
         };
         continue;
@@ -257,12 +260,25 @@ class Session {
     return null;
   }
 
+  // Who trapped, and at which of their instructions. A jump into another
+  // store path traps at its target, so the trapping pc belongs to the
+  // victim. The store path to blame is the one that was running, and the
+  // instruction is the jump, which is the one before the return address.
+  blame(trap) {
+    const running = this.stack.at(-1);
+    if (this.owner(trap.pc) === running) {
+      return { from: running, pc: trap.pc };
+    }
+    const jump = trap.ra - INSN_SIZE;
+    return { from: running, pc: this.owner(jump) === running ? jump : undefined };
+  }
+
   // What a trap out of user mode and the return from it amounted to.
   classify(trap, resume) {
-    const from = this.owner(trap.pc);
+    const { from, pc } = this.blame(trap);
     const to = this.owner(resume.resumePc);
     const said = this.console.slice(trap.consoleMark);
-    const base = { from, pc: trap.pc, depth: this.stack.length };
+    const base = { from, pc, depth: this.stack.length };
 
     // The monitor says so when it refuses something.
     if (said.includes("xnix: DENIED")) {
@@ -310,20 +326,20 @@ class Session {
       return { kind: "refused", depth: 0, broken: culprit ? culprit[1] : null };
     }
 
-    const from = this.owner(trap.pc);
+    const { from, pc } = this.blame(trap);
     const said = this.console.slice(trap.consoleMark);
     if (said.includes("xnix: DENIED")) {
       return {
         kind: "denied",
         from,
-        pc: trap.pc,
+        pc,
         depth: this.stack.length,
         to: null,
         what: said.match(/xnix: DENIED (.*)/)[1],
         victim: this.owner(trap.tval),
       };
     }
-    return { kind: "exit", from, pc: trap.pc, depth: 0, code: report.exitCode };
+    return { kind: "exit", from, pc, depth: 0, code: report.exitCode };
   }
 }
 
