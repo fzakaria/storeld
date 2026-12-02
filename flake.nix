@@ -37,9 +37,16 @@
           ${demo.libcrypto}/${demo.libcrypto.image} $out/closure.img
       '';
 
+      # A closure that tests the rules the demo never trips over.
+      probe = import ./nix/probe.nix {
+        inherit mkStorePath mkClosure;
+        inherit (demo) libc;
+      };
+
       # The file to boot for each scenario.
       scenarios = lib.mapAttrs (_: closure: "${closure}/closure.img") demo.closures // {
         tampered = "${tampered}/closure.img";
+        probe = "${probe}/closure.img";
       };
 
       run = import ./nix/run.nix { inherit pkgs monitor; };
@@ -90,7 +97,7 @@
       }
       // lib.mapAttrs' (name: closure: lib.nameValuePair "closure-${name}" closure) demo.closures;
 
-      # `nix run .#demo`, `.#clean`, `.#pwned` and `.#tampered` boot a scenario on QEMU.
+      # `nix run .#demo`, `.#clean`, `.#pwned`, `.#tampered` and `.#probe` boot a scenario on QEMU.
       apps.${system} = lib.mapAttrs (_: app) runners // {
         default = app runners.demo;
 

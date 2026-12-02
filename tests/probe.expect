@@ -1,0 +1,18 @@
+# The probe: a root that tests the rules no working program trips over.
+# Stack and registers are wiped between store paths, a call cannot be
+# made with sp outside the caller's stack window, and shared code
+# cannot call.
+probe: the stack a callee left, read by its caller: clean
+probe: the stack a callee left, read by the next callee: clean
+probe: the stack a caller left, read by its callee: clean
+probe: a callee that uses three pages of stack: runs
+probe: the three pages, read by the caller: clean
+probe: a callee-saved register, read by the callee: clean
+DENIED xcall with sp at
+probe: an xcall with sp above the stack window: denied
+DENIED xcall from shared code
+probe: an xcall from shared code: denied
+!DIRTY
+!ALLOWED
+!FAILS
+xnix: root returned 0
