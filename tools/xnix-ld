@@ -442,10 +442,9 @@ def command_audit(args: argparse.Namespace) -> None:
         if not image.imports:
             print("  imports nothing")
         for index, imported in enumerate(image.imports):
-            callee = image.refs[imported.slot].path
             print(
                 f"  import {index:<3} {imported.name:<16} = slot {imported.slot} + "
-                f"0x{imported.offset:x}  ({callee})"
+                f"0x{imported.offset:x}"
             )
 
         for export in image.exports:
