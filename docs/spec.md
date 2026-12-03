@@ -1,332 +1,141 @@
-# Xnix 0.2
+# storeld Specification
 
-Xnix is a non-standard RISC-V extension. It makes the unit of linking and
-the unit of protection the same thing: a store path, as Nix defines one.
+storeld is a store-path binary format, linker (`storeld`), and freestanding Linux
+loader (`storeld-run`) for `x86_64` and `aarch64`. It makes an immutable Nix store
+path—rather than an individual symbol—the unit of dynamic linkage, reducing
+load-time work from $O(\text{imported symbols})$ to $O(\text{referenced store paths})$.
 
-This document says what the instructions do. [design.md](design.md) says why
-they are shaped this way, what they cost, and what came before them.
-
-The extension is named by RISC-V's rule for non-standard extensions, an `X`
-followed by a name, and is written `rv64im_xnix` in an ISA string. The
-patched assembler accepts `-march=rv64im_xnix` and `.option arch, +xnix`.
+This document specifies the binary format, the stub ABI, and the loader
+semantics. [design.md](design.md) explains the motivation, measurements,
+tradeoffs, and future hardware outlook.
 
 ## Terms
 
 Store path
-: A directory under `/nix/store`, the output of one build. Xnix cares about
-one file in it, the image.
+: An immutable output directory under `/nix/store`. An storeld derivation places
+one flat image file in its `out` output (`lib/<name>.sld`), so
+`nix-store --query --references` reports the exact dependency graph stored in
+the image header.
 
 Image
-: One store path as the CPU sees a store path: a flat, position-independent
-memory image. The first part is read and executed, the rest is read and
-written, and no byte of it is patched when it is loaded. The format is in
-[include/xnix/image.h](../include/xnix/image.h).
+: One store path compiled to a page-aligned, position-independent flat memory
+image (`STORELD1`), defined in [include/storeld/image.h](../include/storeld/image.h).
 
 Identity
-: The SHA-256 of an image's bytes.
+: The SHA-256 digest of an image's file bytes `[0, file_size)`.
 
-Reference
-: The identity of another image, stored in an image's header. The references
-of an image are numbered from zero, and the number is the reference's
-_slot_. These are the same references `nix-store --query --references`
-prints, because the image header contains the store path of each one and
-Nix finds references by scanning for them.
+Reference (slot)
+: A pair `(sha256, path)` naming a referenced `.sld` image in `/nix/store`.
+References are numbered from `0`; the index is the reference's _slot_.
 
 Import
-: A callee, as a pair: a slot and an offset into the image in that slot. An
-image's imports are numbered from zero. Both numbers are fixed when the
-image is built, because the image in the slot is fixed.
+: A build-time resolved callee `(slot, offset, name_off)`. Both `slot` and
+`offset` are constants fixed when the importing store path is built.
 
 Export
-: An offset in an image that holds an `xentry` or an `xshare` instruction.
-The first is an _entry_: its code runs as the image it is in. The second is
-_shared code_: its code runs as whichever image called it.
+: A pair `(offset, name_off)` recording the byte offset of a function offered
+to downstream store paths at build time.
 
-Closure
-: An image and everything reachable from it through references. The image a
-closure starts from is its _root_.
+## Image layout
 
-Kernel
-: The system call interface, presented as an image. Its exports are system
-call numbers.
+Every image is linked at virtual address `0`, so every symbol value equals its
+byte offset from the image's runtime base address. All segment boundaries are
+aligned to `STORELD_PAGE_SIZE` (`4096` bytes):
 
-## State
+| Virtual range                         | Permissions           | Backing                      | Contents                                                                       |
+| ------------------------------------- | --------------------- | ---------------------------- | ------------------------------------------------------------------------------ |
+| `[0, ro_size)`                        | `PROT_READ \| EXEC`   | File (`[0, ro_size)`)        | Header, `refs[]`, `imports[]`, `exports[]`, strings, stubs, `.text`, `.rodata` |
+| `[slots_off, slots_off + slots_size)` | `RW` then `PROT_READ` | Anonymous (when `nrefs > 0`) | `uint64_t __storeld_slot_bases[nrefs]` (absent when `nrefs == 0`)              |
+| `[rw_off, file_size)`                 | `PROT_READ \| WRITE`  | File (`[rw_off, file_size)`) | Initialized `.data` (absent when `.data` is empty)                             |
+| `[ALIGN(file_size), mem_size)`        | `PROT_READ \| WRITE`  | Anonymous                    | Zero-initialized `.bss`                                                        |
 
-A hart with Xnix has five pieces of state that user mode cannot read or
-write.
+Key invariants enforced by `storeld seal` and `storeld-run`:
 
-| State         | Holds                                                                                                                    |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Store table   | For each loaded image: its identity, its base address, its sizes, and for each slot the store table entry the slot names |
-| Current       | The store table entry of the image whose code is running                                                                 |
-| Trusted stack | One frame per call in progress between store paths                                                                       |
-| Pending lends | Ranges queued by `xlend` and `xlendw` for the next call                                                                  |
-| Stack mark    | The lowest stack address written since the stack was last zeroed                                                         |
+- `magic == "STORELD1"`, `arch` matches host (`1` = `x86_64`, `2` = `aarch64`).
+- `ro_size > 0` and `ro_size % 4096 == 0`, `slots_size % 4096 == 0`,
+  `rw_off % 4096 == 0`, and `ro_size + slots_size == rw_off`.
+- If `nrefs > 0`: `slots_off == ro_size` and `slots_size >= nrefs * 8`.
+  If `nrefs == 0`: `slots_off == 0` and `slots_size == 0` (zero linkage pages).
+- `ro_size <= file_size <= mem_size`. When `.data` is empty, `file_size == ro_size`
+  so the file on disk does not store zero padding for `.storeld.slots`.
+- Every table (`refs`, `imports`, `exports`) and every NUL-terminated string
+  (`name_off`, `refs[i].path_off`) lies strictly inside `[0, ro_size)`.
 
-A frame of the trusted stack holds the caller's store table entry, the
-return address, the caller's `sp`, `gp`, `tp` and `s0` to `s11`, the top of
-the caller's stack window, and the lends the caller made for this call. A
-frame for shared code also holds the image the code belongs to.
+## Stock-ISA import stubs
 
-In silicon the store table would be a structure in memory that supervisor
-mode points a CSR at, as it points `satp` at a page table, with a small
-cache in front of it. The prototype keeps all five pieces as variables of a
-machine-mode monitor. This document specifies behaviour, and either
-implementation satisfies it.
+Unmodified C/C++ code calls imported functions normally (`call foo` / `bl foo`).
+`storeld glue` defines a local function symbol for each import in
+`.text.storeld.imports` that computes `base = __storeld_slot_bases[slot] + offset`
+and tail-jumps without touching the stack, argument registers, or return address.
 
-## Instructions
+### `x86_64` (System V AMD64 ABI)
 
-All seven instructions are 32 bits wide. `xcall` and `xtail` use the
-`custom-0` major opcode (`0001011`), and the other five use `custom-1`
-(`0101011`).
+Uses `r11` (caller-saved scratch register, unused for arguments or return values):
 
-| Instruction        | 31..25    | 24..20  | 19..15  | 14..12 | 11..7   | 6..0      |
-| ------------------ | --------- | ------- | ------- | ------ | ------- | --------- |
-| `xcall n`          | n[19:13]  | n[12:8] | n[7:3]  | n[2:0] | `00000` | `0001011` |
-| `xtail n`          | n[19:13]  | n[12:8] | n[7:3]  | n[2:0] | `00001` | `0001011` |
-| `xret`             | `0000000` | `00000` | `00000` | `000`  | `00000` | `0101011` |
-| `xlend rs1, rs2`   | `0000000` | rs2     | rs1     | `001`  | `00000` | `0101011` |
-| `xlendw rs1, rs2`  | `0000001` | rs2     | rs1     | `001`  | `00000` | `0101011` |
-| `xcheck rs1, rs2`  | `0000000` | rs2     | rs1     | `010`  | `00000` | `0101011` |
-| `xcheckw rs1, rs2` | `0000001` | rs2     | rs1     | `010`  | `00000` | `0101011` |
-
-`xentry` and `xshare` are not new encodings. They are the HINTs
-`slti x0, x0, 0x649` (`0x64902013`) and `slti x0, x0, 0x64a`
-(`0x64a02013`), in the part of the HINT space the unprivileged
-specification designates for custom use. A hart without Xnix executes them
-as no-ops.
-
-### xcall n, xtail n
-
-Call import `n` of the current image.
-
-```
-if shared code is running:               fault(call from shared code)
-if n >= current.import_count:            fault(import out of range)
-import = current.imports[n]
-callee = current.slots[import.slot]
-
-if callee is the kernel:
-    system_call(import.offset)           # see "System calls"
-    pending_lends = {}
-    pc = return address
-    done
-
-target = callee.base + import.offset
-pad = the instruction at target
-if pad is neither xentry nor xshare:     fault(not an entry)
-if the trusted stack is full:            fault(call depth)
-
-if pad is xshare:                        # see "Shared code"
-    push frame { caller = current, return_pc, sp, gp, tp, s0..s11,
-                 code = callee }
-    pending_lends = {}
-    gp, tp, s0..s11 = 0;  t0..t6 = 0;  ra = 0
-    pc = target
-    done
-
-if sp is not in the caller's stack window:   fault(stack)
-zero the stack from the stack mark up to sp
-stack mark = sp
-
-push frame {
-    caller        = current
-    return_pc     = return address
-    sp, gp, tp, s0..s11
-    stack_top     = top of the caller's stack window
-    lends         = pending_lends
-}
-pending_lends = {}
-
-gp, tp, s0..s11 = 0;  t0..t6 = 0;  ra = 0
-stack window = everything below sp
-current = callee
-pc = target
+```asm
+foo:
+    movq  __storeld_slot_bases + slot*8(%rip), %r11
+    addq  $offset, %r11          # omitted if offset == 0
+    jmpq  *%r11
 ```
 
-The return address is `pc + 4` for `xcall` and the value of `ra` for
-`xtail`. `xtail` exists so that an import stub can be a single instruction:
-a C compiler that knows nothing about Xnix emits `call memcpy`, the linker
-points that call at a stub named `memcpy`, and the stub is `xtail n`.
+Size: 17 bytes (aligned to 16 bytes), 3 instructions, 1 L1-hot load from the
+current image's slot base table.
 
-`a0` to `a7` pass through unchanged. They are the arguments. A caller that
-uses fewer than eight leaves whatever it had in the rest, and the callee
-can read that.
+### `aarch64` (AAPCS64)
 
-The callee starts with nothing else of the caller's except what was lent.
-The registers a callee would have to preserve are saved in the frame and
-zeroed. The stack below `sp` is the callee's to use, and the part of it
-that anyone wrote is zeroed first: it held the caller's dead frames.
+Uses `x16`/`x17` (IP0/IP1, explicitly reserved by AAPCS64 for inter-procedural
+linker veneers):
 
-### xret
-
-Return from the image that the last `xcall` or `xtail` entered.
-
-```
-if the trusted stack is empty:    the root has returned; the machine stops
-pop frame
-if the frame is not for shared code:
-    zero the stack from the stack mark up to frame.sp
-    stack mark = frame.sp
-    stack window = frame.stack_top
-sp, gp, tp, s0..s11 = frame's
-t0..t6 = 0;  a2..a7 = 0;  ra = 0
-pending_lends = {}
-current = frame.caller
-pc = frame.return_pc
+```asm
+foo:
+    adrp  x16, __storeld_slot_bases + slot*8
+    ldr   x16, [x16, #:lo12:__storeld_slot_bases + slot*8]
+    add   x16, x16, #offset      # or movz/movk x17 + add for offset >= 4096
+    br    x16
 ```
 
-`a0` and `a1` pass through unchanged. They are the result.
+Size: 16 bytes (`offset < 4096`), 20 bytes (`offset < 65536`), or 24 bytes
+(up to 4 GiB), 1 L1-hot load.
 
-The callee never holds the return address, and the caller's callee-saved
-registers are restored from the frame, whatever the callee left in them. A
-callee cannot return anywhere but to its caller, and cannot hand its caller
-registers the calling convention says are preserved with anything else in
-them.
+## Relocations
 
-### xlend rs1, rs2 and xlendw rs1, rs2
+An storeld image is never patched at load time (only the separate `.storeld.slots`
+page is populated). Therefore:
 
-Queue the range of `rs2` bytes starting at address `rs1` to be lent to the
-callee of the next `xcall` or `xtail`: read-only for `xlend`, read and
-write for `xlendw`.
+- Intra-image code and data references use PC-relative addressing (`-fPIE -fvisibility=hidden`).
+- Cross-image function calls bind statically at build time to the local stub in
+  `.text.storeld.imports`.
+- `storeld check` rejects object files containing load-time absolute relocations
+  (`R_X86_64_64`, `R_X86_64_32`, `R_X86_64_32S`, `R_AARCH64_ABS64`,
+  `R_AARCH64_ABS32`) in loaded sections.
 
-```
-if too many lends are pending:                               fault(lend count)
-if current may not access [rs1, rs1 + rs2) that way:         fault(lend)
-append the range to pending_lends
-```
+## Loader semantics (`storeld-run`)
 
-A lend lasts until the call it was made for returns. An image can lend
-memory it borrowed, with no more access than it was given.
+`storeld-run [--verify] [--stats] <root.sld> [args...]` executes a root image:
 
-### xcheck rs1, rs2 and xcheckw rs1, rs2
+1. **Closure discovery (BFS).** Opens `root.sld`, maps its header, and walks
+   every `refs[s].path` transitively, deduplicating shared store paths (such as
+   `libc` in diamond dependency graphs).
+2. **Optional cryptographic verification (`--verify`).** Computes SHA-256 over
+   each image's file bytes `[0, file_size)` and checks it against the parent's
+   `refs[s].hash`. Any mismatch aborts with exit code `126` before user code runs.
+3. **Mapping.** For each image, reserves `[0, mem_size)` via anonymous
+   `PROT_NONE` `mmap` (preserving full Linux ASLR), maps `[0, ro_size)` as
+   `PROT_READ | PROT_EXEC` directly from the immutable file, maps `.storeld.slots`
+   (if `nrefs > 0`) as anonymous `PROT_READ | PROT_WRITE`, and maps `.data`/`.bss`
+   (if `mem_size > rw_off`).
+4. **$O(\text{store paths})$ binding.** For each image with `nrefs > 0`, writes
+   `__storeld_slot_bases[s] = refs[s]->base` for `0 <= s < nrefs` and immediately
+   calls `mprotect(__storeld_slot_bases, slots_size, PROT_READ)`.
+5. **Execution.** Invokes `((int (*)(int, char **))(root->base + root->hdr->entry))(argc, argv)`
+   and exits with its return status via `exit_group`.
 
-Fault unless the range of `rs2` bytes starting at address `rs1` lies
-inside one range that was lent for the current call: lent at all for
-`xcheck`, lent for writing for `xcheckw`. A range of no bytes passes.
+## Auditing and diffing
 
-```
-if rs2 == 0:                                                 done
-if no lend of the current call covers [rs1, rs1 + rs2):      fault(not lent)
-```
-
-The memory rule lets an image touch its own data and what it was lent, and
-cannot tell which of the two a given pointer was meant to be. A caller that
-passes the address of the callee's own data, where the callee expected a
-pointer to the caller's, gets the callee to read or write that data for it.
-`xcheck` is how a callee refuses. An entry that uses a pointer argument
-checks it first.
-
-The fault ends the callee's call, as any fault does. The caller that passed
-the pointer finds `-1` in `a0`.
-
-### xentry and xshare
-
-Neither has an effect when executed. Their meaning is in `xcall`: an import
-has to land on one of them, and which one decides what the call does.
-
-## Shared code
-
-A call that lands on `xshare` does not change the current image. The code
-at the target belongs to the callee, and runs as the caller:
-
-- with the caller's memory rights, including the lends the caller holds,
-- on the caller's stack, with the stack window unchanged,
-- able to read and execute the callee's read-only part,
-- unable to read or write the callee's writable part.
-
-Shared code is for functions that keep no state, such as `memcpy`. It needs
-no lend, because the pointers it is given are ones the caller can already
-use. It cannot be aimed at its own image's data, because it cannot reach
-that data.
-
-While shared code runs, `xcall` and `xtail` fault. An operand in shared code
-indexes the import table of the image the code came from, and the image
-that is running is a different one. `xret` returns to the caller and
-restores its registers, as it does for any call.
-
-Running another image's code with one's own rights is a decision to trust
-that code. The linker makes an image say so: `xnix-ld` refuses to import a
-shared export from a reference the store path has not named as trusted.
-Because a reference is a hash, an export that is an entry when the importer
-is built cannot become shared code later.
-
-## Memory
-
-While an image is current, user mode may:
-
-- execute and read the image's read-only part,
-- read and write the image's writable part,
-- read and write the stack below the `sp` its caller had at the call,
-- read, or read and write, each range lent for the current call.
-
-Every other access raises an access fault, as it would under PMP or a page
-table. In particular an image cannot execute any other image's code by
-jumping to it. The only way to another image is `xcall`.
-
-The stack below the caller's `sp` reads as zero when an image is entered.
-`xcall` zeroes what the caller wrote there, and `xret` zeroes what the
-callee wrote. The stack mark makes that cost in proportion to the stack
-that was used, and not to the size of the stack.
-
-## System calls
-
-`ecall` from user mode is always a fault.
-
-A system call is an import whose slot names the kernel. The import's offset
-is the system call number, arguments are in `a0` to `a7`, and the result is
-in `a0`. The current image does not change. The kernel acts on the
-authority of the image that made the call: a buffer argument has to be
-memory that image may access. An image that passes a system call a pointer
-it was itself handed checks the pointer first, with `xcheck`.
-
-An image whose references do not include the kernel has no import that
-names a system call and so cannot make one.
-
-## Faults
-
-A fault is any of: a memory access the current image may not make, an
-`ecall`, an instruction that is neither standard nor Xnix, and the fault
-cases in the pseudocode above.
-
-A fault ends the call it happened in. The frame is popped as `xret` would
-pop it, and the caller resumes with `a0 = -1` and the fault's number in
-`a1`. A fault in shared code ends the shared call. A fault in the root,
-which has no caller, stops the machine.
-
-## Loading
-
-Loading a closure measures every image and resolves every slot to the
-loaded image with that identity. A closure with a slot that resolves to
-nothing is refused before any of it runs.
-
-Because an image's identity covers its header, and its header holds the
-identities of its references, the identity of a root covers every byte of
-its closure. That one value is what a machine would report to a remote
-verifier.
-
-## The prototype
-
-The prototype in this repository is a machine-mode monitor for a stock
-RV64IM hart. It differs from the text above in these ways:
-
-- The instructions trap as illegal and the monitor emulates them. A call and
-  its return cost about 1,900 machine-mode instructions. See
-  [design.md](design.md#what-it-costs).
-- The memory rule is enforced with PMP, reprogrammed on every call and
-  return. PMP ranges are multiples of four bytes, so the end of a lend is
-  rounded up by as much as three bytes.
-- QEMU's `virt` machine has 16 PMP entries, which leaves room for four
-  lends per call.
-- There is no stack mark. The monitor gives an image its stack 512 bytes at
-  a time and takes an access fault just below that as the stack growing.
-  The monitor then knows how deep the stack went to the nearest 512 bytes,
-  and zeroes that much.
-
-- The trusted stack is 16 frames deep, the store table holds 16 images, and
-  an image has at most 8 references.
-- There is one hart, no paging and no supervisor mode. The monitor is also
-  the kernel, with two system calls.
-- An image is measured whole when it is loaded. A system with demand paging
-  would need a hash tree over the image, as fs-verity has, to check a page
-  when the page is first mapped.
+- `storeld audit [--json] [--all] <image...>` prints each image's architecture,
+  SHA-256, segment layout, import-to-slot compression ratio, references,
+  imports, and exports.
+- `storeld diff <old.sld> <new.sld>` compares two builds of a store path and
+  reports size delta, added/removed/changed references, and added/removed
+  imports and exports.
