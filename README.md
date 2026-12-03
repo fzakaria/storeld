@@ -12,6 +12,7 @@
   <a href="#why-this-exists">Why</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#try-it">Try it</a> ·
+  <a href="#using-it-in-nix">Using it in Nix</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#built-in-security-bonus">Security bonus</a> ·
   <a href="docs/spec.md">Specification</a> ·
@@ -58,7 +59,7 @@ immutable store paths:
 Even after eliminating library search ([Shrinkwrap](https://arxiv.org/abs/2211.05118))
 and symbol-name lookup ([MatR](https://arxiv.org/abs/2501.06716)), ELF dynamic
 linking still runs `ld.so`, still stores `.dynsym`/`.dynstr`/`.gnu.hash`/`.rela.*`,
-and still patches $O(\text{symbols})$ GOT entries into private CoW pages on
+and still patches `O(symbols)` GOT entries into private CoW pages on
 every launch. Static linking avoids `ld.so`, but duplicates shared libraries
 across every container on a host and forces gigabyte re-links on 1-line edits.
 
@@ -84,18 +85,19 @@ as standard Linux ELF shared libraries (`ld.so`) and as storeld store-path image
 - **2.3× smaller on disk** (no `.dynsym`, `.dynstr`, `.gnu.hash`, `.rela.plt`, `.got.plt`, and `storeld-run` itself is **7.7 KB** vs. ~250 KB for `ld.so`)
 - **4.2× less private dirty/anonymous RAM** per process (40 KB vs. 168 KB) and **1.9× lower RSS**
 
-### Scaling sweep: $O(\text{symbols})$ vs. $O(\text{store paths})$
+### Scaling sweep: `O(symbols)` vs. `O(store paths)`
 
 `nix run .#bench-scale` sweeps **1,000 to 200,000** C++-mangled symbols across
-**40 libraries**. As symbols grow 200×, `ELF + ld.so` grows linearly in both
-startup latency and private dirty RAM, while `storeld` stays **completely flat**:
+**40 libraries**. Against modern Full RELRO (`BIND_NOW`) ELF linking, `ld.so`
+grows linearly in both startup latency and private dirty RAM, while `storeld`
+stays **completely flat**:
 
-| Symbols | Libs | ELF `BIND_NOW` | ELF lazy | **storeld** |   Speedup | ELF Anon RAM | **storeld Anon RAM** | ELF disk | **storeld disk** |
-| ------: | ---: | -------------: | -------: | ----------: | --------: | -----------: | -------------------: | -------: | ---------------: |
-|   1,000 |   40 |        3.04 ms |  2.58 ms | **0.91 ms** |      3.3× |       312 KB |            **52 KB** |   0.5 MB |       **0.3 MB** |
-|  10,000 |   40 |        4.37 ms |  2.73 ms | **0.98 ms** |      4.5× |       380 KB |            **52 KB** |   4.5 MB |       **2.0 MB** |
-|  50,000 |   40 |       11.77 ms |  3.48 ms | **0.97 ms** |     12.1× |       696 KB |            **52 KB** |  22.2 MB |       **9.2 MB** |
-| 200,000 |   40 |       45.13 ms |  5.34 ms | **0.97 ms** | **46.6×** |     1,868 KB |            **56 KB** |  88.5 MB |      **36.7 MB** |
+| Symbols | Libs | ELF `BIND_NOW` | **storeld** |   Speedup | ELF Anon RAM | **storeld Anon RAM** | ELF disk | **storeld disk** |
+| ------: | ---: | -------------: | ----------: | --------: | -----------: | -------------------: | -------: | ---------------: |
+|   1,000 |   40 |        3.04 ms | **0.91 ms** |      3.3× |       312 KB |            **52 KB** |   0.5 MB |       **0.3 MB** |
+|  10,000 |   40 |        4.37 ms | **0.98 ms** |      4.5× |       380 KB |            **52 KB** |   4.5 MB |       **2.0 MB** |
+|  50,000 |   40 |       11.77 ms | **0.97 ms** |     12.1× |       696 KB |            **52 KB** |  22.2 MB |       **9.2 MB** |
+| 200,000 |   40 |       45.13 ms | **0.97 ms** | **46.6×** |     1,868 KB |            **56 KB** |  88.5 MB |      **36.7 MB** |
 
 ## Try it
 
@@ -112,14 +114,61 @@ $ nix run github:fzakaria/storeld#audit        # print hashes, slot tables, impo
 $ nix run github:fzakaria/storeld#diff         # diff xz-5.4.6 vs. xz-5.6.1 import tables
 ```
 
+## Using it in Nix
+
+Today, packages are declared with the `mkStorePath` builder in
+[nix/store-path.nix](nix/store-path.nix). Dependencies are passed in
+`references`—Nix builds them first, and `storeld` resolves every cross-package
+import directly from the finished `.sld` images in `/nix/store`:
+
+```nix
+cow = mkStorePath {
+  name = "cow-1.0";
+  srcs = [ ./demo/farm/cow.c ];
+  references = [ libc ];
+  exports = [ "moo" ];
+  headers = [ ./demo/farm/cow.h ];
+};
+
+farm = mkStorePath {
+  name = "farm-1.0";
+  srcs = [ ./demo/farm/farm.c ];
+  references = [ cow ];
+  exports = [ "main" ];
+  entry = "main";
+};
+```
+
+Each derivation places **only** `lib/<name>.sld` in its `out` output (headers
+and debug ELF go in `dev`), and the `.sld` header embeds each dependency's full
+`/nix/store/...` path—so `nix-store --query --references` automatically sees the
+exact same dependency graph `storeld-run` loads:
+
+```console
+$ storeld-run --verify ${farm}/lib/farm-1.0.sld
+moo
+```
+
+In a full Nixpkgs/NixOS integration, `mkStorePath` would be replaced by a
+`stdenv` setup hook / `bintools` linker wrapper (like nixpkgs' existing
+`ld-wrapper`) that intercepts the final link step in ordinary `mkDerivation`
+builds, translates `-L`/`-l` flags pointing into `/nix/store` into `storeld`
+`--ref` slots, and installs a thin wrapper (or Linux `binfmt_misc` handler)
+invoking `storeld-run`.
+
 ## How it works
+
+The core trick is a **PLT-like tail-call stub** that splits every target address
+into `base + offset`. Instead of a per-symbol GOT entry holding the final
+address of each function, `storeld` bakes each function's build-time constant
+`+offset` into the read-only stub instruction stream so **every call into the
+same store path shares one 8-byte base pointer** (`__storeld_slot_bases[slot]`).
 
 1. **Build a store path into a flat image (`storeld`).** Upstream `clang`
    compiles unmodified C with `-fPIE -fvisibility=hidden`. `storeld` reads the
    already-built dependency images in `/nix/store`, resolves every undefined
-   symbol to `(slot, offset)`, and emits three things:
-   - a read-only header holding each reference's SHA-256 and `/nix/store` path
-     (so `nix-store --query --references` sees the exact same graph),
+   symbol to `(slot, offset)`, and emits:
+   - a read-only header holding each reference's SHA-256 and `/nix/store` path,
    - a 1-page slot base table (`__storeld_slot_bases[nrefs]`, absent for leaf
      libraries with `nrefs == 0`),
    - one stock-ISA tail-call stub per imported function.
@@ -143,7 +192,7 @@ $ nix run github:fzakaria/storeld#diff         # diff xz-5.4.6 vs. xz-5.6.1 impo
        br   x16
    ```
 
-2. **Load and bind in $O(\text{store paths})$ (`storeld-run`).** `storeld-run` is a
+2. **Load and bind in `O(store paths)` (`storeld-run`).** `storeld-run` is a
    ~300-line freestanding static Linux binary (7.7 KB, zero libc, zero `ld.so`).
    It walks the reference graph in `/nix/store`, `mmap`s every image's `R-X`
    segment straight from disk (100% shared across processes), writes one base
