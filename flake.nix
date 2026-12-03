@@ -72,6 +72,45 @@
         inherit (demoX86) libc;
       };
 
+      storeldHook = import ./nix/hook.nix {
+        inherit pkgs storeld;
+        toolchain = toolchainX86;
+        storeld-run = loaderX86;
+      };
+
+      # Ordinary pkgs.stdenv.mkDerivation builds driven transparently by storeldHook.
+      libcStdenv = pkgs.stdenv.mkDerivation {
+        name = "libc-stdenv-2.40";
+        src = ./demo/libc;
+        nativeBuildInputs = [ storeldHook ];
+        buildPhase = "$CC -shared -o libc.so libc.c";
+        installPhase = ''
+          install -D libc.so $out/lib/libc.so
+          install -D libc.h $out/include/libc.h
+        '';
+      };
+
+      cowStdenv = pkgs.stdenv.mkDerivation {
+        name = "cow-stdenv-1.0";
+        src = ./demo/farm;
+        nativeBuildInputs = [ storeldHook ];
+        buildInputs = [ libcStdenv ];
+        buildPhase = "$CC -shared -o libcow.so cow.c -lc";
+        installPhase = ''
+          install -D libcow.so $out/lib/libcow.so
+          install -D cow.h $out/include/cow.h
+        '';
+      };
+
+      farmStdenv = pkgs.stdenv.mkDerivation {
+        name = "farm-stdenv-1.0";
+        src = ./demo/farm;
+        nativeBuildInputs = [ storeldHook ];
+        buildInputs = [ cowStdenv ];
+        buildPhase = "$CC -o farm farm.c -lcow";
+        installPhase = "install -D -m755 farm $out/bin/farm";
+      };
+
       mkRunX86 =
         {
           name,
@@ -143,10 +182,11 @@
     in
     {
       packages.${system} = {
-        inherit storeld;
+        inherit storeld storeldHook;
         storeld-run = loaderX86;
         storeld-run-aarch64 = loaderArm;
         farm-x86_64 = demoX86.farm;
+        farm-stdenv = farmStdenv;
         farm-aarch64 = demoArm.farm;
         farm-elf-x86_64 = tradX86.farm;
         farm-elf-aarch64 = tradArm.farm;
@@ -280,6 +320,15 @@
         bench = pkgs.runCommand "check-bench" { } ''
           ${lib.getExe bench.runner} --spawns 20 --rounds 50 --json bench.json | tee bench.txt
           grep -F "storeld (storeld-run)" bench.txt
+          touch $out
+        '';
+
+        # Ordinary stdenv.mkDerivation + storeldHook produces a directly executable #!storeld-run binary.
+        stdenv-farm = pkgs.runCommand "check-stdenv-farm" { } ''
+          got=$(${farmStdenv}/bin/farm)
+          test "$got" = "moo"
+          ${lib.getExe storeld} audit ${farmStdenv}/bin/farm | tee audit.txt
+          grep -F "libcow.so" audit.txt
           touch $out
         '';
       };

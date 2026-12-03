@@ -25,6 +25,7 @@ pkgs.nixfmt-tree.override {
       includes = [
         "*.py"
         "tools/storeld"
+        "tools/storeld-cc"
       ];
     };
     formatter.prettier = {

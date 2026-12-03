@@ -7,6 +7,7 @@ pkgs.runCommand "storeld"
   }
   ''
     install -D -m755 ${../tools/storeld} $out/bin/storeld
+    install -D -m755 ${../tools/storeld-cc} $out/bin/storeld-cc
     install -D -m644 ${../tools/image.ld} $out/share/storeld/image.ld
     patchShebangs $out/bin
   ''

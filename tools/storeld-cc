@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""storeld-cc: drop-in C compiler/linker wrapper for stdenv.mkDerivation builds.
+
+Accepts standard cc flags (-c, -shared, -o, -I, -L, -l) and builds immutable
+STORELD1 store-path libraries (.so/.sld) and directly executable #!storeld-run
+binaries with stock clang and lld.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def run(cmd: list[str]) -> None:
+    res = subprocess.run(cmd)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+
+
+def find_lib(name: str, search_dirs: list[Path]) -> Path:
+    for d in search_dirs:
+        for ext in (".so", ".sld"):
+            cand = d / f"lib{name}{ext}"
+            if cand.is_file():
+                return cand.resolve()
+    sys.exit(f"storeld-cc: cannot find -l{name} in {[str(d) for d in search_dirs]}")
+
+
+def main() -> None:
+    arch = os.environ.get("STORELD_ARCH", "x86_64")
+    target = os.environ.get("STORELD_TARGET", "x86_64-unknown-linux-gnu")
+    resource_dir = os.environ["STORELD_RESOURCE_DIR"]
+    image_ld = os.environ["STORELD_IMAGE_LD"]
+    interp = os.environ["STORELD_INTERP"]
+
+    env_includes = [p for p in os.environ.get("STORELD_INCLUDE_DIRS", "").split(":") if p]
+    env_libdirs = [Path(p) for p in os.environ.get("STORELD_LIB_DIRS", "").split(":") if p]
+
+    base_cflags = [
+        f"--target={target}",
+        "-fPIE",
+        "-fvisibility=hidden",
+        "-fno-jump-tables",
+        "-ffreestanding",
+        "-fno-builtin",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-stack-protector",
+        f"-resource-dir={resource_dir}",
+        "-O2",
+    ]
+    for inc in env_includes:
+        base_cflags.append(f"-I{inc}")
+
+    args = sys.argv[1:]
+    compile_only = False
+    shared = False
+    output: str | None = None
+    extra_cflags: list[str] = []
+    lib_dirs: list[Path] = []
+    libs: list[str] = []
+    inputs: list[str] = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-c":
+            compile_only = True
+        elif a == "-shared":
+            shared = True
+        elif a == "-o" and i + 1 < len(args):
+            i += 1
+            output = args[i]
+        elif a.startswith("-o") and len(a) > 2:
+            output = a[2:]
+        elif a == "-L" and i + 1 < len(args):
+            i += 1
+            lib_dirs.append(Path(args[i]))
+        elif a.startswith("-L") and len(a) > 2:
+            lib_dirs.append(Path(a[2:]))
+        elif a == "-l" and i + 1 < len(args):
+            i += 1
+            libs.append(args[i])
+        elif a.startswith("-l") and len(a) > 2:
+            libs.append(a[2:])
+        elif a in ("-I", "-D", "-U", "-include") and i + 1 < len(args):
+            extra_cflags.extend([a, args[i + 1]])
+            i += 1
+        elif a.startswith("-Wl,"):
+            pass
+        elif a.startswith("-"):
+            extra_cflags.append(a)
+        else:
+            inputs.append(a)
+        i += 1
+
+    if compile_only:
+        cmd = ["clang", *base_cflags, *extra_cflags, "-c", *inputs]
+        if output:
+            cmd += ["-o", output]
+        run(cmd)
+        return
+
+    out_path = Path(output or "a.out")
+    search_dirs = lib_dirs + env_libdirs
+    ref_paths = [find_lib(lib_name, search_dirs) for lib_name in libs]
+
+    # Use the final $out path in the header when building inside a Nix derivation.
+    nix_out = os.environ.get("out")
+    if nix_out:
+        subdir = "lib" if shared else "bin"
+        image_name = f"{nix_out}/{subdir}/{out_path.name}"
+    else:
+        image_name = str(out_path.resolve())
+
+    with tempfile.TemporaryDirectory(prefix="storeld-cc-") as tmp:
+        tmp_dir = Path(tmp)
+        objects: list[str] = []
+        for idx, src in enumerate(inputs):
+            p = Path(src)
+            if p.suffix == ".o":
+                objects.append(src)
+            elif p.suffix in (".S", ".s"):
+                obj = str(tmp_dir / f"in{idx}.o")
+                run(["clang", f"--target={target}", "-c", "-o", obj, src])
+                objects.append(obj)
+            else:
+                obj = str(tmp_dir / f"in{idx}.o")
+                run(["clang", *base_cflags, *extra_cflags, "-c", "-o", obj, src])
+                objects.append(obj)
+
+        if objects:
+            run(["storeld", "check", "--readelf", "llvm-readelf", *objects])
+
+        glue_s = str(tmp_dir / "glue.s")
+        glue_o = str(tmp_dir / "glue.o")
+        elf = str(tmp_dir / "image.elf")
+        raw = str(tmp_dir / "image.bin")
+
+        glue_cmd = [
+            "storeld",
+            "glue",
+            "--arch",
+            arch,
+            "--name",
+            image_name,
+            "--nm",
+            "llvm-nm",
+            "--export-all",
+            "-o",
+            glue_s,
+        ]
+        if not shared:
+            glue_cmd += ["--entry", "main"]
+        for ref in ref_paths:
+            glue_cmd += ["--ref", str(ref)]
+        glue_cmd += objects
+        run(glue_cmd)
+
+        run(["clang", f"--target={target}", "-c", "-o", glue_o, glue_s])
+        run(
+            [
+                "ld.lld",
+                "-static",
+                "-nostdlib",
+                "--build-id=none",
+                "-e",
+                "__storeld_header",
+                "-T",
+                image_ld,
+                "-o",
+                elf,
+                glue_o,
+                *objects,
+            ]
+        )
+        run(["llvm-objcopy", "-O", "binary", elf, raw])
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        seal_cmd = ["storeld", "seal", raw, "-o", str(out_path)]
+        if not shared:
+            seal_cmd += ["--interp", interp]
+        run(seal_cmd)
+
+
+if __name__ == "__main__":
+    main()
