@@ -10,12 +10,14 @@
  *     read-only .storeld section inside the first R-X PT_LOAD segment.
  *   - All offsets inside struct storeld_header (and its child tables) are
  *     relative to __storeld_header so every link-time offset is 100% PIC-safe.
- *   - When nrefs > 0, .storeld.slots sits in its own page-aligned RW PT_LOAD
- *     segment (p_filesz = 0, zero bytes on disk), populated once with one
- *     8-byte base pointer per referenced store path and immediately mprotect'd
- *     PROT_READ before any user instruction executes.
+ *   - Intra-image relative relocations (e.g., global pointer tables, .data.rel.ro,
+ *     and C++ vtables) are packed by ld.lld into standard .relr.dyn and applied
+ *     by storeld-run in a compact `+= base` pass before user code runs.
+ *   - .data.rel.ro and .storeld.slots share a page-aligned RELRO PT_LOAD segment
+ *     that is populated at load time and immediately mprotect'd PROT_READ before
+ *     any user instruction executes.
  *
- * Load-time work scales with O(store paths), not O(imported symbols).
+ * Cross-library binding scales with O(store paths), not O(imported symbols).
  * The identity of an image is the SHA-256 of its entire ELF file on disk.
  */
 #ifndef STORELD_IMAGE_H
@@ -44,8 +46,12 @@ struct storeld_header {
   uint32_t flags;
   /* Offset of __storeld_slot_bases relative to __storeld_header (0 if nrefs == 0). */
   uint32_t slots_off;
-  /* Size of the slot base table in bytes (page-aligned, 0 if nrefs == 0). */
-  uint32_t slots_size;
+  /* Page-aligned RELRO region (.data.rel.ro + .storeld.slots) locked PROT_READ before main(). */
+  uint32_t relro_off;
+  uint32_t relro_size;
+  /* Packed ELF DT_RELR relative relocations (.relr.dyn), relative to __storeld_header. */
+  uint32_t relr_off;
+  uint32_t relr_size;
   /* Offset of the entry point relative to __storeld_header, or 0 for a library. */
   uint32_t entry;
   /* All table and string offsets below are relative to __storeld_header. */

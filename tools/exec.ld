@@ -11,7 +11,7 @@ PHDRS
   phdr    PT_PHDR      PHDRS;
   interp  PT_INTERP;
   ro      PT_LOAD      FILEHDR PHDRS FLAGS(5);
-  slots   PT_LOAD      FLAGS(6);
+  relro   PT_LOAD      FLAGS(6);
   rw      PT_LOAD      FLAGS(6);
   storeld 0x6574534c   FLAGS(4);
   stack   PT_GNU_STACK FLAGS(6);
@@ -25,6 +25,11 @@ SECTIONS
 
   .storeld : ALIGN(8) { KEEP(*(.storeld)) } :ro :storeld
 
+  . = ALIGN(8);
+  __storeld_relr_start = .;
+  .relr.dyn : ALIGN(8) { *(.relr.dyn) } :ro
+  __storeld_relr_end = .;
+
   .text : ALIGN(16) {
     *(.text.storeld.imports)
     *(.text .text.*)
@@ -34,12 +39,19 @@ SECTIONS
 
   . = ALIGN(PAGE_SIZE);
 
-  .storeld.slots (NOLOAD) : ALIGN(PAGE_SIZE) {
+  .data.rel.ro : ALIGN(PAGE_SIZE) {
+    __storeld_relro_start = .;
+    *(.data.rel.ro .data.rel.ro.*)
+  } :relro
+
+  .storeld.slots (NOLOAD) : {
+    . = ALIGN(8);
     __storeld_slots_start = .;
     KEEP(*(.storeld.slots))
-    . = ALIGN(PAGE_SIZE);
     __storeld_slots_end = .;
-  } :slots
+    . = ALIGN(PAGE_SIZE);
+    __storeld_relro_end = .;
+  } :relro
 
   . = ALIGN(PAGE_SIZE);
 
@@ -49,8 +61,12 @@ SECTIONS
     *(.bss .bss.* .sbss .sbss.* COMMON)
   } :rw
 
-  __storeld_slots_size = __storeld_slots_end - __storeld_slots_start;
-  __storeld_slots_off = (__storeld_slots_size > 0) ? __storeld_slots_start : __storeld_header;
+  __storeld_relr_size = __storeld_relr_end - __storeld_relr_start;
+  __storeld_relr_off = (__storeld_relr_size > 0) ? __storeld_relr_start : __storeld_header;
+  __storeld_slots_bytes = __storeld_slots_end - __storeld_slots_start;
+  __storeld_slots_off = (__storeld_slots_bytes > 0) ? __storeld_slots_start : __storeld_header;
+  __storeld_relro_size = __storeld_relro_end - __storeld_relro_start;
+  __storeld_relro_off = (__storeld_relro_size > 0) ? __storeld_relro_start : __storeld_header;
 
   /DISCARD/ : {
     *(.dynamic) *(.dynsym) *(.dynstr) *(.gnu.hash) *(.hash) *(.rela.*)

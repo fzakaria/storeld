@@ -109,6 +109,17 @@ let
     entry = "main";
   };
 
+  relrTest = mkStorePath {
+    name = "relr-test";
+    srcs = [ ../tests/relr.c ];
+    references = [
+      libc
+      cow
+    ];
+    exports = [ "main" ];
+    entry = "main";
+  };
+
   sshd = mkSshd lzmaClean;
   sshdBackdoored = mkSshd lzmaBackdoored;
 in
@@ -123,6 +134,7 @@ in
     sshd
     sshdBackdoored
     roSlots
+    relrTest
     ;
   systemd = mkSystemd lzmaClean;
 }

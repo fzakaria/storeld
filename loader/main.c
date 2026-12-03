@@ -204,24 +204,37 @@ static int validate_header(const struct storeld_header *hdr, uint64_t section_si
   if (hdr->arch != STORELD_HOST_ARCH) {
     return 0;
   }
-  if ((hdr->slots_size % STORELD_PAGE_SIZE) != 0) {
+  if ((hdr->relro_size % STORELD_PAGE_SIZE) != 0) {
+    return 0;
+  }
+  if (hdr->relro_size > 0) {
+    if (hdr->relro_off == 0) {
+      return 0;
+    }
+    uintptr_t relro_addr = (uintptr_t)(hb + hdr->relro_off);
+    if ((relro_addr % STORELD_PAGE_SIZE) != 0) {
+      return 0;
+    }
+  } else if (hdr->relro_off != 0) {
+    return 0;
+  }
+  if ((hdr->relr_size % sizeof(uint64_t)) != 0) {
+    return 0;
+  }
+  if (hdr->relr_size > 0 && hdr->relr_off == 0) {
     return 0;
   }
   if (hdr->nrefs > MAX_REFS) {
     return 0;
   }
   if (hdr->nrefs > 0) {
-    if (hdr->slots_off == 0 || hdr->slots_size < hdr->nrefs * sizeof(uint64_t)) {
+    uint64_t slots_bytes = (uint64_t)hdr->nrefs * sizeof(uint64_t);
+    if (hdr->slots_off == 0 || hdr->relro_size == 0 || hdr->slots_off < hdr->relro_off ||
+        (uint64_t)(hdr->slots_off - hdr->relro_off) + slots_bytes > hdr->relro_size) {
       return 0;
     }
-    uintptr_t slots_addr = (uintptr_t)(hb + hdr->slots_off);
-    if ((slots_addr % STORELD_PAGE_SIZE) != 0) {
-      return 0;
-    }
-  } else {
-    if (hdr->slots_off != 0 || hdr->slots_size != 0) {
-      return 0;
-    }
+  } else if (hdr->slots_off != 0) {
+    return 0;
   }
 
   if (!table_fits(hdr->refs_off, hdr->nrefs, sizeof(struct storeld_ref), section_size)) {
@@ -244,6 +257,36 @@ static int validate_header(const struct storeld_header *hdr, uint64_t section_si
     }
   }
   return 1;
+}
+
+/* Apply standard ELF DT_RELR packed intra-image relative relocations (`+= base`). */
+static uint64_t apply_relr(uint8_t *base, const uint64_t *relr, size_t relr_size) {
+  uint64_t *where = NULL;
+  uint64_t base_val = (uint64_t)(uintptr_t)base;
+  uint64_t applied = 0;
+  size_t count = relr_size / sizeof(uint64_t);
+
+  for (size_t i = 0; i < count; i++) {
+    uint64_t entry = relr[i];
+    if ((entry & 1u) == 0) {
+      where = (uint64_t *)(base + entry);
+      *where++ += base_val;
+      applied++;
+    } else {
+      if (where == NULL) {
+        die("malformed .relr.dyn bitmap without base address");
+      }
+      uint64_t bits = entry >> 1;
+      for (unsigned bit = 0; bits != 0; bit++, bits >>= 1) {
+        if (bits & 1u) {
+          where[bit] += base_val;
+          applied++;
+        }
+      }
+      where += 63;
+    }
+  }
+  return applied;
 }
 
 static struct loaded_image *find_loaded(const char *path) {
@@ -582,27 +625,35 @@ int storeld_loader_main(uint64_t *sp) {
   }
 
   /*
-   * O(store paths) binding: write one base address per direct reference and
-   * lock the slot table read-only before any user instruction executes.
+   * Apply any packed intra-image RELR relative relocations, write one base
+   * address per direct reference (O(store paths)), and lock the entire RELRO
+   * region (.data.rel.ro + .storeld.slots) PROT_READ before main() runs.
    */
   uint64_t total_imports = 0;
   uint64_t total_slot_writes = 0;
-  uint64_t total_slot_pages = 0;
+  uint64_t total_relro_pages = 0;
+  uint64_t total_relr = 0;
   for (unsigned i = 0; i < image_count; i++) {
     struct loaded_image *img = &images[i];
     total_imports += img->hdr->nimports;
-    if (img->hdr->nrefs == 0) {
-      continue;
+    if (img->hdr->relr_size > 0) {
+      const uint64_t *relr = (const uint64_t *)((uintptr_t)img->hdr + img->hdr->relr_off);
+      total_relr += apply_relr(img->base, relr, img->hdr->relr_size);
     }
-    uint64_t *slots = (uint64_t *)((uintptr_t)img->hdr + img->hdr->slots_off);
-    for (uint32_t s = 0; s < img->hdr->nrefs; s++) {
-      slots[s] = (uint64_t)(uintptr_t)img->refs[s]->base;
+    if (img->hdr->nrefs > 0) {
+      uint64_t *slots = (uint64_t *)((uintptr_t)img->hdr + img->hdr->slots_off);
+      for (uint32_t s = 0; s < img->hdr->nrefs; s++) {
+        slots[s] = (uint64_t)(uintptr_t)img->refs[s]->base;
+      }
+      total_slot_writes += img->hdr->nrefs;
     }
-    if (sys_mprotect(slots, img->hdr->slots_size, PROT_READ) != 0) {
-      die("mprotect slot table PROT_READ failed");
+    if (img->hdr->relro_size > 0) {
+      void *relro = (void *)((uintptr_t)img->hdr + img->hdr->relro_off);
+      if (sys_mprotect(relro, img->hdr->relro_size, PROT_READ) != 0) {
+        die("mprotect RELRO/slot table PROT_READ failed");
+      }
+      total_relro_pages += img->hdr->relro_size / STORELD_PAGE_SIZE;
     }
-    total_slot_writes += img->hdr->nrefs;
-    total_slot_pages += img->hdr->slots_size / STORELD_PAGE_SIZE;
   }
 
   if (stats) {
@@ -613,8 +664,14 @@ int storeld_loader_main(uint64_t *sp) {
     err_u64(total_imports);
     err_str(" imports bound via ");
     err_u64(total_slot_writes);
-    err_str(" slot writes (");
-    err_u64(total_slot_pages);
+    err_str(" slot writes");
+    if (total_relr > 0) {
+      err_str(" + ");
+      err_u64(total_relr);
+      err_str(" RELR");
+    }
+    err_str(" (");
+    err_u64(total_relro_pages);
     err_str(" RO slot pages) in ");
     err_u64(dt_us);
     err_str(" us\n");

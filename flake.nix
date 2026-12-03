@@ -319,6 +319,34 @@
           touch $out
         '';
 
+        # Packed DT_RELR relative relocations: global string tables, vtables, and cross-lib fn ptrs.
+        relr-x86_64 =
+          pkgs.runCommand "check-relr-x86_64" { nativeBuildInputs = [ toolchainX86.bintools ]; }
+            ''
+              STORELD_STATS=1 ${demoX86.relrTest}/${demoX86.relrTest.image} > out.txt 2> err.txt
+              cat err.txt
+              cat out.txt
+              llvm-readelf --relocs ${demoX86.relrTest}/${demoX86.relrTest.image} | grep -F ".relr.dyn"
+              grep -F "RELR" err.txt
+              grep -F "relr: ok" out.txt
+              grep -F "relr: relro" out.txt
+              grep -F "relr: local_fn" out.txt
+              grep -F "moo" out.txt
+              grep -F "relr: rw mutated" out.txt
+              touch $out
+            '';
+
+        relr-aarch64 = pkgs.runCommand "check-relr-aarch64" { } ''
+          STORELD_STATS=1 ${pkgs.qemu-user}/bin/qemu-aarch64 ${demoArm.relrTest}/${demoArm.relrTest.image} > out.txt 2> err.txt
+          cat err.txt
+          cat out.txt
+          grep -F "RELR" err.txt
+          grep -F "relr: local_fn" out.txt
+          grep -F "moo" out.txt
+          grep -F "relr: rw mutated" out.txt
+          touch $out
+        '';
+
         # Diffing clean vs compromised xz flags the added libc ref and run_shell import.
         diff-xz = pkgs.runCommand "check-diff-xz" { } ''
           ${lib.getExe diffApp} > diff.txt

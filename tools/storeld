@@ -40,8 +40,8 @@ PF_W = 2
 ELF64_EHDR = struct.Struct("<16sHHIQQQIHHHHHH")
 ELF64_PHDR = struct.Struct("<IIQQQQQQ")
 
-# struct storeld_header: 8-byte magic + twelve uint32_t fields (56 bytes).
-HEADER = struct.Struct("<8s12I")
+# struct storeld_header: 8-byte magic + fifteen uint32_t fields (68 bytes).
+HEADER = struct.Struct("<8s15I")
 # struct storeld_ref: 32-byte SHA-256 + uint32_t path_off.
 REF = struct.Struct("<32sI")
 # struct storeld_import: slot (u16), flags (u16), offset (u32), name_off (u32).
@@ -49,14 +49,23 @@ IMPORT = struct.Struct("<HHII")
 # struct storeld_export: offset (u32), name_off (u32).
 EXPORT = struct.Struct("<II")
 
-# Relocations that bake an absolute virtual address into a loaded section.
-ABSOLUTE_RELOCATIONS = {
-    "R_X86_64_64",
+# Non-PIC 32-bit absolute relocations cannot be relocated under 64-bit ASLR anywhere.
+NON_PIC_RELOCATIONS = {
     "R_X86_64_32",
     "R_X86_64_32S",
-    "R_AARCH64_ABS64",
     "R_AARCH64_ABS32",
 }
+# 64-bit absolute relocations are allowed in writable .data / .data.rel.ro
+# (where ld.lld --pack-dyn-relocs=relr packs them into .relr.dyn), but never in R-X code/rodata.
+RO_ABS64_RELOCATIONS = {
+    "R_X86_64_64",
+    "R_AARCH64_ABS64",
+}
+RO_SECTION_PREFIXES = (
+    ".rela.text",
+    ".rela.rodata",
+    ".rela.srodata",
+)
 LOADED_SECTION_PREFIXES = (
     ".rela.text",
     ".rela.rodata",
@@ -110,7 +119,10 @@ class Image:
     file_size: int
     ro_size: int
     slots_off: int
-    slots_size: int
+    relro_off: int
+    relro_size: int
+    relr_off: int
+    relr_size: int
     rw_size: int
     entry: int
     name: str
@@ -193,7 +205,10 @@ def parse_image(data: bytes) -> Image:
         arch_raw,
         flags,
         slots_rel,
-        slots_size,
+        relro_rel,
+        relro_size,
+        relr_rel,
+        relr_size,
         entry_rel,
         nrefs,
         refs_off,
@@ -212,9 +227,12 @@ def parse_image(data: bytes) -> Image:
         flags=flags,
         file_size=len(data),
         ro_size=ro_size,
-        slots_off=(pt_vaddr + slots_rel) if slots_size > 0 else 0,
-        slots_size=slots_size,
-        rw_size=max(0, total_rw - slots_size),
+        slots_off=(pt_vaddr + slots_rel) if slots_rel != 0 else 0,
+        relro_off=(pt_vaddr + relro_rel) if relro_size > 0 else 0,
+        relro_size=relro_size,
+        relr_off=(pt_vaddr + relr_rel) if relr_size > 0 else 0,
+        relr_size=relr_size,
+        rw_size=max(0, total_rw - relro_size),
         entry=(pt_vaddr + entry_rel) if entry_rel != 0 else 0,
         name=string_at(data, pt_off + name_off),
         interp=interp,
@@ -380,7 +398,10 @@ def glue_assembly(
         f"    .4byte {int(arch)}",
         "    .4byte 0",
         "    .4byte __storeld_slots_off - __storeld_header",
-        "    .4byte __storeld_slots_size",
+        "    .4byte __storeld_relro_off - __storeld_header",
+        "    .4byte __storeld_relro_size",
+        "    .4byte __storeld_relr_off - __storeld_header",
+        "    .4byte __storeld_relr_size",
         f"    .4byte {entry_expr}",
         f"    .4byte {len(refs)}",
         "    .4byte .Lstoreld_refs - __storeld_header",
@@ -501,14 +522,19 @@ def command_check(args: argparse.Namespace) -> None:
         if not section.startswith(LOADED_SECTION_PREFIXES):
             continue
         fields = line.split()
-        if len(fields) > 2 and fields[2] in ABSOLUTE_RELOCATIONS:
-            offenders.append(f"{section}: {fields[2]} against {fields[-3]}")
+        if len(fields) <= 2:
+            continue
+        rtype = fields[2]
+        if rtype in NON_PIC_RELOCATIONS or (
+            section.startswith(RO_SECTION_PREFIXES) and rtype in RO_ABS64_RELOCATIONS
+        ):
+            offenders.append(f"{section}: {rtype} against {fields[-3]}")
 
     if offenders:
         listing = "\n  ".join(offenders)
         sys.exit(
-            "storeld: these relocations bake an absolute address into the image,\n"
-            "which is never patched at load time:\n  " + listing
+            "storeld: these relocations are not PIC/RELR-compatible (textrel or 32-bit abs):\n  "
+            + listing
         )
 
 
@@ -534,7 +560,8 @@ def image_as_json(image: Image) -> dict:
         "sha256": image.hash.hex(),
         "fileSize": image.file_size,
         "roSize": image.ro_size,
-        "slotsSize": image.slots_size,
+        "relroSize": image.relro_size,
+        "relrSize": image.relr_size,
         "rwSize": image.rw_size,
         "entry": image.entry,
         "interp": image.interp,
@@ -559,9 +586,10 @@ def command_audit(args: argparse.Namespace) -> None:
         print(f"  sha256   {image.hash.hex()}")
         if image.interp:
             print(f"  interp   {image.interp}")
+        relr_note = f", {image.relr_size} B RELR" if image.relr_size > 0 else ""
         print(
-            f"  layout   {image.ro_size} B R-X, {image.slots_size} B slot-table ({len(image.refs)} slots), "
-            f"{image.rw_size} B RW-, {image.file_size} B on disk"
+            f"  layout   {image.ro_size} B R-X, {image.relro_size} B RELRO ({len(image.refs)} slots), "
+            f"{image.rw_size} B RW-{relr_note}, {image.file_size} B on disk"
         )
         print(f"  binding  {len(image.imports)} imports -> {len(image.refs)} load-time slot writes")
 

@@ -163,6 +163,7 @@ def main() -> None:
             "-pie",
             "-nostdlib",
             "--no-dynamic-linker",
+            "--pack-dyn-relocs=relr",
             "--build-id=none",
             "-z",
             "max-page-size=4096",

@@ -221,11 +221,12 @@ automatically—using the Nix dependency graph that already exists.
 
 ## Open problems for full Nixpkgs adoption
 
-- **Global pointers and C++ vtables:** `storeld check` currently forbids
-  absolute relocations (`R_X86_64_64` / `R_AARCH64_ABS64`). Production C++
-  support requires relative vtables (`-fexperimental-relative-c++-abi-vtables`)
-  and relative/offset-based global initializers (or a compact intra-image
-  relative-relocation pass).
+- **Relative C++ vtables (optional optimization):** Global pointers, function
+  pointer tables, `.data.rel.ro`, and classic C++ vtables already work via
+  `storeld-run`'s packed `DT_RELR` (`.relr.dyn`) pass (`checks.relr-x86_64` and
+  `checks.relr-aarch64`). Compiling C++ with
+  `-fexperimental-relative-c++-abi-vtables` can further shrink `R` by turning
+  vtable entries into read-only 32-bit PC-relative offsets.
 - **Imported data symbols:** Symbols like `stdout` or `environ` (as opposed to
   `errno`, which is already a function) need either accessor functions or a
   data-import stub (`slot_base[slot] + data_offset`).

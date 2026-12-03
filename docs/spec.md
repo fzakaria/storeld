@@ -49,15 +49,15 @@ and either `tools/image.ld` (libraries) or `tools/exec.ld` (executables). All
 dynamic linker sections (`.dynamic`, `.dynsym`, `.dynstr`, `.gnu.hash`, `.hash`,
 `.rela.*`, `.got`, `.plt`) are absent.
 
-| Program header              | Permissions            | Backing                   | Contents                                                                        |
-| --------------------------- | ---------------------- | ------------------------- | ------------------------------------------------------------------------------- |
-| `PT_PHDR`                   | `R--`                  | File                      | ELF program header table (used to derive load base under `PT_INTERP`)           |
-| `PT_INTERP` (exec only)     | `R--`                  | File (`.interp`)          | `/nix/store/.../bin/storeld-run`                                                |
-| `PT_LOAD` (`ro`)            | `R-X`                  | File (offset `0`, shared) | ELF headers, `.interp`, `.storeld`, `.text.storeld.imports`, `.text`, `.rodata` |
-| `PT_LOAD` (`slots`)         | `RW-` then `PROT_READ` | Anonymous (`p_filesz=0`)  | `uint64_t __storeld_slot_bases[nrefs]` (omitted when `nrefs == 0`)              |
-| `PT_LOAD` (`rw`)            | `RW-`                  | File + anonymous `.bss`   | Ordinary writable `.data` and `.bss` (omitted when empty)                       |
-| `PT_STORELD` (`0x6574534c`) | `R--`                  | File (inside `ro`)        | `struct storeld_header`, `refs[]`, `imports[]`, `exports[]`, string table       |
-| `PT_GNU_STACK`              | `RW-`                  | —                         | Non-executable stack                                                            |
+| Program header              | Permissions            | Backing                   | Contents                                                                                     |
+| --------------------------- | ---------------------- | ------------------------- | -------------------------------------------------------------------------------------------- |
+| `PT_PHDR`                   | `R--`                  | File                      | ELF program header table (used to derive load base under `PT_INTERP`)                        |
+| `PT_INTERP` (exec only)     | `R--`                  | File (`.interp`)          | `/nix/store/.../bin/storeld-run`                                                             |
+| `PT_LOAD` (`ro`)            | `R-X`                  | File (offset `0`, shared) | ELF headers, `.interp`, `.storeld`, `.relr.dyn`, `.text.storeld.imports`, `.text`, `.rodata` |
+| `PT_LOAD` (`relro`)         | `RW-` then `PROT_READ` | File + anonymous tail     | `.data.rel.ro` + `uint64_t __storeld_slot_bases[nrefs]` (omitted when both empty)            |
+| `PT_LOAD` (`rw`)            | `RW-`                  | File + anonymous `.bss`   | Ordinary writable `.data` and `.bss` (omitted when empty)                                    |
+| `PT_STORELD` (`0x6574534c`) | `R--`                  | File (inside `ro`)        | `struct storeld_header`, `refs[]`, `imports[]`, `exports[]`, string table                    |
+| `PT_GNU_STACK`              | `RW-`                  | —                         | Non-executable stack                                                                         |
 
 Every offset stored inside `struct storeld_header` (`slots_off`, `entry`,
 `refs_off`, `imports_off`, `exports_off`, `name_off`, `ref.path_off`,
@@ -115,15 +115,20 @@ Size: 16 bytes (`offset < 4096`), 20 bytes (`offset < 65536`), or 24 bytes
 
 ## Relocations
 
-A storeld ELF image is never patched at load time (only the separate
-`.storeld.slots` page is populated). Therefore:
+A storeld ELF image has **zero** dynamic symbol relocations (`.rela.plt`,
+`.rela.dyn`, `.got` are absent). Intra-image relative relocations (global
+pointer tables, `.data.rel.ro`, function pointer tables, and C++ vtables) are
+supported via standard packed ELF `DT_RELR` (`.relr.dyn`):
 
 - Intra-image code and data references use PC-relative addressing (`-fPIE -fvisibility=hidden`).
-- Cross-image function calls bind statically at build time to the local stub in
-  `.text.storeld.imports`.
-- `storeld check` rejects object files containing load-time absolute relocations
-  (`R_X86_64_64`, `R_X86_64_32`, `R_X86_64_32S`, `R_AARCH64_ABS64`,
-  `R_AARCH64_ABS32`) in loaded sections.
+- Cross-image function calls (and global pointers to imported functions!) bind
+  statically at build time to the local stub in `.text.storeld.imports`.
+- 64-bit pointer initializers in `.data` and `.data.rel.ro` are packed by
+  `ld.lld --pack-dyn-relocs=relr` into `.relr.dyn` and applied by `storeld-run`
+  in a compact `+= base` pass before `mprotect(..., PROT_READ)` locks
+  `.data.rel.ro` and `.storeld.slots`.
+- `storeld check` rejects non-PIC 32-bit absolute relocations (`R_X86_64_32`,
+  `R_X86_64_32S`, `R_AARCH64_ABS32`) and text/rodata relocations.
 
 ## Loader semantics (`storeld-run`)
 

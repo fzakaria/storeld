@@ -92,8 +92,8 @@ pkgs.stdenvNoCC.mkDerivation {
       -o glue.s "''${objects[@]}"
     clang --target=${toolchain.target} -fPIE -c -o glue.o glue.s
 
-    # Link directly into a standard Linux ELF64 PIE/DSO with zero dynamic relocations.
-    ld.lld -pie -nostdlib --no-dynamic-linker --build-id=none \
+    # Link directly into a standard Linux ELF64 PIE/DSO with packed RELR relative relocations.
+    ld.lld -pie -nostdlib --no-dynamic-linker --pack-dyn-relocs=relr --build-id=none \
       -z max-page-size=4096 \
       -e ${if isExec then entry else "0"} \
       -T ${linkerScript} \
