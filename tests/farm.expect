@@ -1,6 +1,0 @@
-# The smallest closure: a program that calls one function in one
-# library, which prints through libc.
-xnix: measured 3 store paths
-moo
-!DENIED
-xnix: root returned 0

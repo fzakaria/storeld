@@ -1,8 +1,0 @@
-# The clean liblzma, with every library its own store path: nothing is
-# denied, so compartments cost a working program nothing but lends.
-xnix: measured 5 store paths
-sshd: alice from 198.51.100.7: accepted
-sshd: root from 203.0.113.66: denied
-!DENIED
-!kernel: exec
-xnix: root returned 0

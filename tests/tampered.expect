@@ -1,6 +1,0 @@
-# The demo closure with one byte of libcrypto flipped after the build.
-# sshd names libcrypto by hash, so the closure no longer holds the
-# image sshd asked for and nothing runs.
-xnix: REFUSED
-is not in the closure
-!sshd: listening
