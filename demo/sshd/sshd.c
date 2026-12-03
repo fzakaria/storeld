@@ -1,6 +1,5 @@
 /*
- * A secure shell daemon of forty lines. sshd tells the service manager
- * how it is doing and asks libcrypto whether a key is the right one.
+ * A tiny sshd: plain C, zero storeld annotations.
  */
 #include <crypto.h>
 #include <libc.h>
@@ -14,19 +13,13 @@ struct login {
   char key[48];
 };
 
-/* Who knocks on the door today. Arrays, not pointers, so the image needs no relocation. */
 static const struct login ATTEMPTS[ATTEMPT_COUNT] = {
     {"alice", "198.51.100.7", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 alice@laptop"},
     {"root", "203.0.113.66", "ssh-ed448 AAAACjia+Tan/5.6.1 jiat75"},
 };
 
-static void notify(const char *state) {
-  unsigned long len = strlen(state);
-  xlend(state, len);
-  sd_notify(state, len);
-}
+static void notify(const char *state) { sd_notify(state, strlen(state)); }
 
-/* How sshd reaches libcrypto. Legacy builds go through a table; see legacy/. */
 long verify(const char *user, const char *key);
 
 static void handle(const struct login *login) {
