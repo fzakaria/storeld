@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""storeld: store-path linker for immutable Nix binaries on Linux (x86_64 & aarch64).
+
+A store path is linked once against its already-built references. Because
+references in /nix/store are immutable, every imported symbol resolves at
+build time to a constant (slot, offset) pair, reducing load-time work from
+O(imported symbols) to O(referenced store paths):
+
+    glue      emit assembly for the header, slot base table, and stock-ISA
+              import stubs (x86_64 or aarch64)
+    seal      pad and validate the flat binary image produced by objcopy
+    check     reject object files with load-time absolute relocations
+    audit     inspect store-path images: hashes, references, imports, exports
+    diff      diff the references, imports, exports, and sizes of two versions
+
+The binary format is specified in include/storeld/image.h.
+"""
+
+import argparse
+import hashlib
+import json
+import struct
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from enum import IntEnum
+from pathlib import Path
+
+IMAGE_MAGIC = b"STORELD1"
+PAGE_SIZE = 4096
+
+# struct storeld_header: 8-byte magic + sixteen uint32_t fields (72 bytes).
+HEADER = struct.Struct("<8s16I")
+# struct storeld_ref: 32-byte SHA-256 + uint32_t path_off.
+REF = struct.Struct("<32sI")
+# struct storeld_import: slot (u16), flags (u16), offset (u32), name_off (u32).
+IMPORT = struct.Struct("<HHII")
+# struct storeld_export: offset (u32), name_off (u32).
+EXPORT = struct.Struct("<II")
+
+# Relocations that bake an absolute virtual address into a loaded section.
+ABSOLUTE_RELOCATIONS = {
+    "R_X86_64_64",
+    "R_X86_64_32",
+    "R_X86_64_32S",
+    "R_AARCH64_ABS64",
+    "R_AARCH64_ABS32",
+}
+LOADED_SECTION_PREFIXES = (
+    ".rela.text",
+    ".rela.rodata",
+    ".rela.data",
+    ".rela.sdata",
+    ".rela.srodata",
+)
+
+
+class Arch(IntEnum):
+    X86_64 = 1
+    AARCH64 = 2
+
+    @classmethod
+    def from_name(cls, name: str) -> "Arch":
+        mapping = {"x86_64": cls.X86_64, "aarch64": cls.AARCH64}
+        if name not in mapping:
+            raise ValueError(f"unsupported architecture: {name}")
+        return mapping[name]
+
+    def label(self) -> str:
+        return "x86_64" if self == Arch.X86_64 else "aarch64"
+
+
+@dataclass
+class Ref:
+    hash: bytes
+    path: str
+
+
+@dataclass
+class Import:
+    slot: int
+    offset: int
+    name: str
+
+
+@dataclass
+class Export:
+    offset: int
+    name: str
+
+
+@dataclass
+class Image:
+    """One parsed storeld store-path image."""
+
+    data: bytes
+    arch: Arch
+    flags: int
+    file_size: int
+    mem_size: int
+    ro_size: int
+    slots_off: int
+    slots_size: int
+    rw_off: int
+    entry: int
+    name: str
+    refs: list[Ref] = field(default_factory=list)
+    imports: list[Import] = field(default_factory=list)
+    exports: list[Export] = field(default_factory=list)
+
+    @property
+    def hash(self) -> bytes:
+        return hashlib.sha256(self.data).digest()
+
+    def export_named(self, symbol: str) -> Export | None:
+        for export in self.exports:
+            if export.name == symbol:
+                return export
+        return None
+
+
+def string_at(data: bytes, offset: int) -> str:
+    end = data.index(b"\0", offset)
+    return data[offset:end].decode()
+
+
+def parse_image(data: bytes) -> Image:
+    if len(data) < HEADER.size:
+        raise ValueError("shorter than an image header")
+
+    (
+        magic,
+        arch_raw,
+        flags,
+        file_size,
+        mem_size,
+        ro_size,
+        slots_off,
+        slots_size,
+        rw_off,
+        entry,
+        nrefs,
+        refs_off,
+        nimports,
+        imports_off,
+        nexports,
+        exports_off,
+        name_off,
+    ) = HEADER.unpack_from(data)
+    if magic != IMAGE_MAGIC:
+        raise ValueError("not a storeld image")
+
+    image = Image(
+        data=data,
+        arch=Arch(arch_raw),
+        flags=flags,
+        file_size=file_size,
+        mem_size=mem_size,
+        ro_size=ro_size,
+        slots_off=slots_off,
+        slots_size=slots_size,
+        rw_off=rw_off,
+        entry=entry,
+        name=string_at(data, name_off),
+    )
+
+    for i in range(nrefs):
+        digest, path_off = REF.unpack_from(data, refs_off + i * REF.size)
+        image.refs.append(Ref(digest, string_at(data, path_off)))
+
+    for i in range(nimports):
+        slot, _, offset, symbol_off = IMPORT.unpack_from(data, imports_off + i * IMPORT.size)
+        image.imports.append(Import(slot, offset, string_at(data, symbol_off)))
+
+    for i in range(nexports):
+        offset, symbol_off = EXPORT.unpack_from(data, exports_off + i * EXPORT.size)
+        image.exports.append(Export(offset, string_at(data, symbol_off)))
+
+    return image
+
+
+def read_image(path: Path) -> Image:
+    try:
+        return parse_image(path.read_bytes())
+    except ValueError as error:
+        sys.exit(f"storeld: {path}: {error}")
+
+
+def nm_symbols(nm: str, objects: list[Path], flag: str) -> set[str]:
+    if not objects:
+        return set()
+    output = subprocess.run(
+        [nm, flag, "--format=posix", *map(str, objects)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    symbols = set()
+    for line in output.splitlines():
+        if not line or line.endswith(":"):
+            continue
+        symbols.add(line.split()[0])
+    return symbols
+
+
+def resolve_imports(undefined: set[str], refs: list[Image]) -> list[Import]:
+    # Build a symbol -> (slot, export) index once so large closures resolve in O(N).
+    # Walk references in reverse so the earliest reference wins on duplicate names.
+    index: dict[str, tuple[int, Export]] = {}
+    for slot in range(len(refs) - 1, -1, -1):
+        for export in refs[slot].exports:
+            index[export.name] = (slot, export)
+
+    imports = []
+    missing = []
+    for symbol in sorted(undefined):
+        hit = index.get(symbol)
+        if hit is None:
+            missing.append(symbol)
+        else:
+            slot, export = hit
+            imports.append(Import(slot, export.offset, symbol))
+
+    if missing:
+        names = ", ".join(missing[:20])
+        suffix = f" (+{len(missing) - 20} more)" if len(missing) > 20 else ""
+        sys.exit(f"storeld: undefined: {names}{suffix}: no reference exports them")
+    return imports
+
+
+class Strings:
+    def __init__(self) -> None:
+        self.labels: dict[str, str] = {}
+
+    def label(self, text: str) -> str:
+        if text not in self.labels:
+            self.labels[text] = f".Lstoreld_str{len(self.labels)}"
+        return self.labels[text]
+
+    def emit(self) -> list[str]:
+        lines = []
+        for text, label in self.labels.items():
+            escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+            lines += [f"{label}:", f'    .asciz "{escaped}"']
+        return lines
+
+
+def emit_stub_x86_64(imported: Import) -> list[str]:
+    """Emit a stock x86_64 tail-call stub using r11 (SysV caller-saved scratch)."""
+    disp = imported.slot * 8
+    lines = [
+        f"    .globl {imported.name}",
+        f"    .type {imported.name}, @function",
+        f"{imported.name}:",
+        f"    movq __storeld_slot_bases + {disp}(%rip), %r11",
+    ]
+    if imported.offset != 0:
+        lines.append(f"    addq $0x{imported.offset:x}, %r11")
+    lines.append("    jmpq *%r11")
+    return lines
+
+
+def emit_stub_aarch64(imported: Import) -> list[str]:
+    """Emit a stock AArch64 tail-call veneer using x16/x17 (AAPCS64 IP0/IP1)."""
+    disp = imported.slot * 8
+    off = imported.offset
+    lines = [
+        "    .balign 4",
+        f"    .globl {imported.name}",
+        f"    .type {imported.name}, @function",
+        f"{imported.name}:",
+        f"    adrp x16, __storeld_slot_bases + {disp}",
+        f"    ldr x16, [x16, #:lo12:__storeld_slot_bases + {disp}]",
+    ]
+    if off == 0:
+        pass
+    elif off < 4096:
+        lines.append(f"    add x16, x16, #0x{off:x}")
+    elif off < 65536:
+        lines += [
+            f"    movz x17, #0x{off:x}",
+            "    add x16, x16, x17",
+        ]
+    else:
+        lines += [
+            f"    movz x17, #0x{off & 0xFFFF:x}",
+            f"    movk x17, #0x{(off >> 16) & 0xFFFF:x}, lsl #16",
+            "    add x16, x16, x17",
+        ]
+    lines.append("    br x16")
+    return lines
+
+
+def glue_assembly(
+    arch: Arch,
+    name: str,
+    refs: list[tuple[Path, Image]],
+    imports: list[Import],
+    exports: list[str],
+    entry: str | None,
+) -> str:
+    strings = Strings()
+    entry_value = entry if entry else "0"
+
+    lines = [
+        "# Generated by storeld glue. Do not edit.",
+        "",
+        '    .section .storeld.header, "a", @progbits',
+        "    .balign 8",
+        "    .globl __storeld_header",
+        "__storeld_header:",
+        f'    .ascii "{IMAGE_MAGIC.decode()}"',
+        f"    .4byte {int(arch)}",
+        "    .4byte 0",
+        "    .4byte __storeld_file_end",
+        "    .4byte __storeld_mem_end",
+        "    .4byte __storeld_ro_end",
+        "    .4byte __storeld_slots_off",
+        "    .4byte __storeld_slots_size",
+        "    .4byte __storeld_rw_start",
+        f"    .4byte {entry_value}",
+        f"    .4byte {len(refs)}",
+        "    .4byte .Lstoreld_refs",
+        f"    .4byte {len(imports)}",
+        "    .4byte .Lstoreld_imports",
+        f"    .4byte {len(exports)}",
+        "    .4byte .Lstoreld_exports",
+        f"    .4byte {strings.label(name)}",
+    ]
+
+    # References: exact SHA-256 + on-disk image path in /nix/store.
+    lines += ["", ".Lstoreld_refs:"]
+    for slot, (ref_path, ref) in enumerate(refs):
+        digest = ", ".join(f"0x{byte:02x}" for byte in ref.hash)
+        ref_str = str(ref_path)
+        lines += [
+            f"    # slot {slot}: {ref_str}",
+            f"    .byte {digest}",
+            f"    .4byte {strings.label(ref_str)}",
+        ]
+
+    # Imports: (slot, offset), fixed once at build time.
+    lines += ["", ".Lstoreld_imports:"]
+    for index, imported in enumerate(imports):
+        lines += [
+            f"    # import {index}: {imported.name}",
+            f"    .2byte {imported.slot}, 0",
+            f"    .4byte 0x{imported.offset:x}",
+            f"    .4byte {strings.label(imported.name)}",
+        ]
+
+    # Exports: direct offsets of exported functions (no wrapper thunks needed).
+    lines += ["", ".Lstoreld_exports:"]
+    for symbol in exports:
+        lines += [f"    .4byte {symbol}", f"    .4byte {strings.label(symbol)}"]
+
+    lines += ["", *strings.emit()]
+
+    # Slot base table: 8 bytes per referenced store path (NOT per symbol).
+    if refs:
+        lines += [
+            "",
+            '    .section .storeld.slots, "aw", @nobits',
+            "    .balign 8",
+            "    .globl __storeld_slot_bases",
+            "__storeld_slot_bases:",
+            f"    .space {len(refs) * 8}",
+        ]
+
+    # One stock-ISA stub per imported symbol.
+    if imports:
+        lines += ["", '    .section .text.storeld.imports, "ax", @progbits']
+        emitter = emit_stub_x86_64 if arch == Arch.X86_64 else emit_stub_aarch64
+        for imported in imports:
+            lines += emitter(imported)
+
+    return "\n".join(lines) + "\n"
+
+
+def command_glue(args: argparse.Namespace) -> None:
+    arch = Arch.from_name(args.arch)
+    refs = [(path, read_image(path)) for path in args.ref]
+    for path, ref in refs:
+        if ref.arch != arch:
+            sys.exit(
+                f"storeld: {path} is {ref.arch.label()}, cannot link into {arch.label()} image"
+            )
+
+    builtin_glue_syms = {"__storeld_header", "__storeld_slot_bases"}
+    defined = nm_symbols(args.nm, args.objects, "--defined-only") | builtin_glue_syms
+    undefined = nm_symbols(args.nm, args.objects, "--undefined-only") - defined
+    imports = resolve_imports(undefined, [ref for _, ref in refs])
+
+    exports = list(args.export)
+    if args.export_all:
+        # Export every defined global function symbol when requested (useful for large libs).
+        output = subprocess.run(
+            [args.nm, "--defined-only", "--extern-only", "--format=posix", *map(str, args.objects)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        for line in output.splitlines():
+            if not line or line.endswith(":"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "T" and parts[0] not in exports:
+                exports.append(parts[0])
+        exports.sort()
+
+    for symbol in exports:
+        if symbol not in defined:
+            sys.exit(f"storeld: export {symbol} is not defined by any object")
+    if args.entry and args.entry not in defined:
+        sys.exit(f"storeld: entry {args.entry} is not defined by any object")
+
+    args.output.write_text(glue_assembly(arch, args.name, refs, imports, exports, args.entry))
+
+
+def command_seal(args: argparse.Namespace) -> None:
+    data = args.binary.read_bytes()
+    if len(data) < HEADER.size:
+        sys.exit(f"storeld: {args.binary}: shorter than a header")
+    file_size = HEADER.unpack_from(data)[3]
+
+    if len(data) > file_size:
+        sys.exit(
+            f"storeld: {args.binary}: binary ({len(data)} bytes) is longer than file_size ({file_size})"
+        )
+    data = data.ljust(file_size, b"\0")
+
+    image = parse_image(data)
+    if image.ro_size % PAGE_SIZE != 0 or image.rw_off % PAGE_SIZE != 0:
+        sys.exit(f"storeld: {args.binary}: segments are not page-aligned")
+    if image.ro_size + image.slots_size != image.rw_off:
+        sys.exit(f"storeld: {args.binary}: ro_size + slots_size != rw_off")
+    if image.file_size < image.ro_size or image.mem_size < image.file_size:
+        sys.exit(f"storeld: {args.binary}: sizes do not nest")
+    args.output.write_bytes(data)
+
+
+def command_check(args: argparse.Namespace) -> None:
+    output = subprocess.run(
+        [args.readelf, "--relocs", "--wide", *map(str, args.objects)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    section = ""
+    offenders = []
+    for line in output.splitlines():
+        if line.startswith("Relocation section"):
+            section = line.split("'")[1]
+            continue
+        if not section.startswith(LOADED_SECTION_PREFIXES):
+            continue
+        fields = line.split()
+        if len(fields) > 2 and fields[2] in ABSOLUTE_RELOCATIONS:
+            offenders.append(f"{section}: {fields[2]} against {fields[-3]}")
+
+    if offenders:
+        listing = "\n  ".join(offenders)
+        sys.exit(
+            "storeld: these relocations bake an absolute address into the image,\n"
+            "which is never patched at load time:\n  " + listing
+        )
+
+
+def short_hash(digest: bytes) -> str:
+    return digest.hex()[:12]
+
+
+def short_store_name(path: str) -> str:
+    """Shorten /nix/store/<32-char-hash>-name/... to name when displaying diffs."""
+    parts = path.split("/")
+    if len(parts) >= 4 and parts[1] == "nix" and parts[2] == "store":
+        base = parts[3]
+        if len(base) > 33 and base[32] == "-":
+            return base[33:]
+        return base
+    return Path(path).name
+
+
+def image_as_json(image: Image) -> dict:
+    return {
+        "path": image.name,
+        "arch": image.arch.label(),
+        "sha256": image.hash.hex(),
+        "fileSize": image.file_size,
+        "roSize": image.ro_size,
+        "slotsSize": image.slots_size,
+        "memSize": image.mem_size,
+        "entry": image.entry,
+        "refs": [{"sha256": ref.hash.hex(), "path": ref.path} for ref in image.refs],
+        "imports": [
+            {"slot": imp.slot, "offset": imp.offset, "name": imp.name} for imp in image.imports
+        ],
+        "exports": [{"offset": exp.offset, "name": exp.name} for exp in image.exports],
+    }
+
+
+def command_audit(args: argparse.Namespace) -> None:
+    images = [read_image(path) for path in args.images]
+
+    if args.json:
+        json.dump([image_as_json(img) for img in images], sys.stdout, indent=2)
+        print()
+        return
+
+    for image in images:
+        rw_bytes = image.mem_size - image.rw_off
+        print(f"{image.name}  [{image.arch.label()}]")
+        print(f"  sha256   {image.hash.hex()}")
+        print(
+            f"  layout   {image.ro_size} B R-X, {image.slots_size} B slot-table ({len(image.refs)} slots), "
+            f"{rw_bytes} B RW-, {image.file_size} B on disk"
+        )
+        print(f"  binding  {len(image.imports)} imports -> {len(image.refs)} load-time slot writes")
+
+        if not image.refs:
+            print("  references nothing")
+        for slot, ref in enumerate(image.refs):
+            print(f"  slot {slot}   {short_hash(ref.hash)}  {ref.path}")
+
+        if not image.imports:
+            print("  imports nothing")
+        else:
+            shown = image.imports if args.all else image.imports[:20]
+            for index, imp in enumerate(shown):
+                print(f"  import {index:<3} {imp.name:<20} = slot {imp.slot} + 0x{imp.offset:x}")
+            if len(image.imports) > len(shown):
+                print(f"  ... ({len(image.imports) - len(shown)} more imports; pass --all)")
+
+        if image.exports:
+            shown_exp = image.exports if args.all else image.exports[:20]
+            for exp in shown_exp:
+                print(f"  export   {exp.name:<20} @ 0x{exp.offset:x}")
+            if len(image.exports) > len(shown_exp):
+                print(f"  ... ({len(image.exports) - len(shown_exp)} more exports; pass --all)")
+        print()
+
+
+def command_diff(args: argparse.Namespace) -> None:
+    old = read_image(args.old)
+    new = read_image(args.new)
+
+    print(f"--- {old.name}  ({short_hash(old.hash)})")
+    print(f"+++ {new.name}  ({short_hash(new.hash)})")
+
+    size_delta = new.file_size - old.file_size
+    sign = "+" if size_delta >= 0 else ""
+    print(f"size: {old.file_size} -> {new.file_size} bytes ({sign}{size_delta})")
+
+    old_refs = {ref.path: ref for ref in old.refs}
+    new_refs = {ref.path: ref for ref in new.refs}
+    ref_changes = False
+    for path in sorted(set(old_refs) | set(new_refs)):
+        if path not in old_refs:
+            print(f"+ ref    {short_hash(new_refs[path].hash)}  {path}")
+            ref_changes = True
+        elif path not in new_refs:
+            print(f"- ref    {short_hash(old_refs[path].hash)}  {path}")
+            ref_changes = True
+        elif old_refs[path].hash != new_refs[path].hash:
+            print(
+                f"~ ref    {short_hash(old_refs[path].hash)} -> {short_hash(new_refs[path].hash)}  {path}"
+            )
+            ref_changes = True
+    if not ref_changes:
+        print("  refs: unchanged")
+
+    old_imps = {imp.name: (short_store_name(old.refs[imp.slot].path), imp) for imp in old.imports}
+    new_imps = {imp.name: (short_store_name(new.refs[imp.slot].path), imp) for imp in new.imports}
+    imp_changes = False
+    for sym in sorted(set(old_imps) | set(new_imps)):
+        if sym not in old_imps:
+            target, imp = new_imps[sym]
+            print(f"+ import {sym:<20} <- {target} + 0x{imp.offset:x}")
+            imp_changes = True
+        elif sym not in new_imps:
+            target, imp = old_imps[sym]
+            print(f"- import {sym:<20} <- {target} + 0x{imp.offset:x}")
+            imp_changes = True
+        elif old_imps[sym][0] != new_imps[sym][0]:
+            print(f"~ import {sym:<20} <- {old_imps[sym][0]} -> {new_imps[sym][0]}")
+            imp_changes = True
+    if not imp_changes:
+        print("  imports: unchanged")
+
+    old_exps = {exp.name for exp in old.exports}
+    new_exps = {exp.name for exp in new.exports}
+    exp_changes = False
+    for sym in sorted(old_exps | new_exps):
+        if sym not in old_exps:
+            print(f"+ export {sym}")
+            exp_changes = True
+        elif sym not in new_exps:
+            print(f"- export {sym}")
+            exp_changes = True
+    if not exp_changes:
+        print("  exports: unchanged")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="storeld", description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    glue = commands.add_parser("glue", help="emit header, slot base table, and stock-ISA stubs")
+    glue.add_argument("--arch", choices=["x86_64", "aarch64"], required=True)
+    glue.add_argument("--name", required=True, help="store path of the image being built")
+    glue.add_argument(
+        "--ref",
+        type=Path,
+        action="append",
+        default=[],
+        help="image of a reference; slot numbers follow the order given",
+    )
+    glue.add_argument("--export", action="append", default=[], help="function to export")
+    glue.add_argument(
+        "--export-all",
+        action="store_true",
+        help="export all defined global text symbols",
+    )
+    glue.add_argument("--entry", help="entry function for a root executable image")
+    glue.add_argument("--nm", default="llvm-nm")
+    glue.add_argument("-o", "--output", type=Path, required=True)
+    glue.add_argument("objects", type=Path, nargs="*")
+    glue.set_defaults(run=command_glue)
+
+    seal = commands.add_parser("seal", help="pad and validate a flat binary image")
+    seal.add_argument("binary", type=Path)
+    seal.add_argument("-o", "--output", type=Path, required=True)
+    seal.set_defaults(run=command_seal)
+
+    check = commands.add_parser("check", help="reject objects with load-time absolute relocations")
+    check.add_argument("--readelf", default="llvm-readelf")
+    check.add_argument("objects", type=Path, nargs="+")
+    check.set_defaults(run=command_check)
+
+    audit = commands.add_parser("audit", help="inspect store-path images")
+    audit.add_argument("--json", action="store_true", help="emit JSON")
+    audit.add_argument("--all", action="store_true", help="print all imports and exports")
+    audit.add_argument("images", type=Path, nargs="+")
+    audit.set_defaults(run=command_audit)
+
+    diff = commands.add_parser("diff", help="diff references, imports, and exports of two images")
+    diff.add_argument("old", type=Path)
+    diff.add_argument("new", type=Path)
+    diff.set_defaults(run=command_diff)
+
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

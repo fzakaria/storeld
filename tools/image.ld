@@ -1,36 +1,60 @@
 /*
- * The layout of one store path's image.
+ * Architecture-neutral linker script for one storeld store-path image.
  *
- * The image is linked at address 0, so every symbol's value is its
- * offset in the image. The header comes first, then everything that
- * is read and executed, then a page boundary, then data.
+ * Linked at address 0 so every symbol's value equals its byte offset in
+ * the image. Three page-aligned regions keep code 100% shared and linkage
+ * strictly read-only after load:
+ *
+ *   [0, __storeld_ro_end)         R-X  header, stubs, .text, .rodata
+ *   [__storeld_slots_start, ...)  R--  __storeld_slot_bases[nrefs] (mprotect'd RO)
+ *   [__storeld_rw_start, ...)     RW-  .data and .bss
  */
-OUTPUT_ARCH(riscv)
-
 PAGE_SIZE = 4096;
 
 SECTIONS
 {
   . = 0;
 
-  .xnix.header : { KEEP(*(.xnix.header)) }
+  .storeld.header : { KEEP(*(.storeld.header)) }
 
   .text : {
-    *(.text.xnix.exports)
-    *(.text.xnix.imports)
+    *(.text.storeld.imports)
     *(.text .text.*)
   }
 
   .rodata : { *(.rodata .rodata.* .srodata .srodata.*) }
 
   . = ALIGN(PAGE_SIZE);
-  __xnix_ro_end = .;
+  __storeld_ro_end = .;
+
+  .storeld.slots (NOLOAD) : {
+    __storeld_slots_start = .;
+    KEEP(*(.storeld.slots))
+    . = ALIGN(PAGE_SIZE);
+    __storeld_slots_end = .;
+  }
+
+  . = ALIGN(PAGE_SIZE);
+  __storeld_rw_start = .;
 
   .data : { *(.data .data.* .sdata .sdata.*) }
-  __xnix_file_end = .;
+  __storeld_data_end = .;
 
-  .bss : { *(.bss .bss.* .sbss .sbss.* COMMON) }
-  __xnix_mem_end = .;
+  .bss (NOLOAD) : {
+    *(.bss .bss.* .sbss .sbss.* COMMON)
+    . = ALIGN(PAGE_SIZE);
+  }
+  __storeld_mem_end = .;
 
-  /DISCARD/ : { *(.comment) *(.riscv.attributes) *(.eh_frame*) *(.note.*) }
+  __storeld_slots_size = __storeld_slots_end - __storeld_slots_start;
+  __storeld_slots_off = (__storeld_slots_size > 0) ? __storeld_slots_start : 0;
+  __storeld_file_end = (__storeld_data_end > __storeld_rw_start) ? __storeld_data_end : __storeld_ro_end;
+
+  /DISCARD/ : {
+    *(.comment)
+    *(.eh_frame*)
+    *(.note.*)
+    *(.ARM.attributes)
+    *(.riscv.attributes)
+  }
 }
