@@ -116,45 +116,48 @@ $ nix run github:fzakaria/storeld#diff         # diff xz-5.4.6 vs. xz-5.6.1 impo
 
 ## Using it in Nix
 
-Today, packages are declared with the `mkStorePath` builder in
-[nix/store-path.nix](nix/store-path.nix). Dependencies are passed in
-`references`—Nix builds them first, and `storeld` resolves every cross-package
-import directly from the finished `.sld` images in `/nix/store`:
+Add `storeldHook` to `nativeBuildInputs` in an ordinary
+`pkgs.stdenv.mkDerivation`. The setup hook sets `CC=storeld-cc`, discovers
+`buildInputs` headers and libraries automatically, and turns standard
+`$CC -shared` / `$CC -lfoo` invocations into immutable `STORELD1` store-path
+images:
 
 ```nix
-cow = mkStorePath {
+cow = pkgs.stdenv.mkDerivation {
   name = "cow-1.0";
-  srcs = [ ./demo/farm/cow.c ];
-  references = [ libc ];
-  exports = [ "moo" ];
-  headers = [ ./demo/farm/cow.h ];
+  src = ./demo/farm;
+  nativeBuildInputs = [ storeldHook ];
+  buildInputs = [ libc ];
+  buildPhase = "$CC -shared -o libcow.so cow.c -lc";
+  installPhase = ''
+    install -D libcow.so $out/lib/libcow.so
+    install -D cow.h $out/include/cow.h
+  '';
 };
 
-farm = mkStorePath {
+farm = pkgs.stdenv.mkDerivation {
   name = "farm-1.0";
-  srcs = [ ./demo/farm/farm.c ];
-  references = [ cow ];
-  exports = [ "main" ];
-  entry = "main";
+  src = ./demo/farm;
+  nativeBuildInputs = [ storeldHook ];
+  buildInputs = [ cow ];
+  buildPhase = "$CC -o farm farm.c -lcow";
+  installPhase = "install -D -m755 farm $out/bin/farm";
 };
 ```
 
-Each derivation places **only** `lib/<name>.sld` in its `out` output (headers
-and debug ELF go in `dev`), and the `.sld` header embeds each dependency's full
-`/nix/store/...` path—so `nix-store --query --references` automatically sees the
-exact same dependency graph `storeld-run` loads:
+Executables prepend a 4096-byte `#!/nix/store/.../bin/storeld-run` page before
+the `STORELD1` header so the Linux kernel invokes `storeld-run` directly via
+`execve()`—no shell wrapper, no `ld.so`, no `binfmt_misc`:
 
 ```console
-$ storeld-run --verify ${farm}/lib/farm-1.0.sld
+$ nix build github:fzakaria/storeld#farm-stdenv
+$ ./result/bin/farm
 moo
+$ nix-store --query --references ./result
+/nix/store/…-cow-stdenv-1.0
+/nix/store/…-storeld-run-x86_64
+/nix/store/…-farm-stdenv-1.0
 ```
-
-In a full Nixpkgs/NixOS integration, `mkStorePath` would be replaced by a
-`stdenv` setup hook / `bintools` linker wrapper (like nixpkgs' existing
-`ld-wrapper`) that intercepts the final link step in ordinary `mkDerivation`
-builds, translates `-L`/`-l` flags pointing into `/nix/store` into `storeld`
-`--ref` slots, and installs a thin wrapper (or Linux `binfmt_misc` handler)
-invoking `storeld-run`.
 
 ## How it works
 
