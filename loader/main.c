@@ -234,8 +234,8 @@ static struct loaded_image *load_one(const char *path, const uint8_t *expected_h
   }
   uint64_t fsize = (uint64_t)fsize_raw;
 
-  /* Map the first page to inspect the header (or the whole file when verifying). */
-  size_t probe_len = verify ? (size_t)fsize : STORELD_PAGE_SIZE;
+  /* Map up to two pages to inspect the header (page 0 may hold a #! shebang). */
+  size_t probe_len = verify ? (size_t)fsize : (2u * STORELD_PAGE_SIZE);
   if (probe_len > (size_t)fsize) {
     probe_len = (size_t)fsize;
   }
@@ -245,7 +245,15 @@ static struct loaded_image *load_one(const char *path, const uint8_t *expected_h
     die("mmap header probe failed");
   }
 
-  struct storeld_header hdr_copy = *(const struct storeld_header *)probe;
+  /* Executable .sld binaries may prepend a 4096-byte #!/.../storeld-run page. */
+  uint64_t img_off = 0;
+  if (probe_len >= STORELD_PAGE_SIZE + sizeof(struct storeld_header) && probe[0] == '#' &&
+      probe[1] == '!') {
+    img_off = STORELD_PAGE_SIZE;
+  }
+  uint64_t img_size = fsize - img_off;
+
+  struct storeld_header hdr_copy = *(const struct storeld_header *)(probe + img_off);
   if (!cmemeq(hdr_copy.magic, STORELD_IMAGE_MAGIC, STORELD_MAGIC_SIZE) ||
       hdr_copy.arch != STORELD_HOST_ARCH || hdr_copy.ro_size == 0 ||
       hdr_copy.mem_size < hdr_copy.ro_size || (hdr_copy.ro_size % STORELD_PAGE_SIZE) != 0) {
@@ -258,7 +266,7 @@ static struct loaded_image *load_one(const char *path, const uint8_t *expected_h
   }
   uint8_t digest[STORELD_HASH_SIZE];
   if (verify) {
-    storeld_sha256(probe, (size_t)fsize, digest);
+    storeld_sha256(probe + img_off, (size_t)img_size, digest);
     if (expected_hash != NULL && !cmemeq(digest, expected_hash, STORELD_HASH_SIZE)) {
       err_str("storeld-run: REFUSED: ");
       err_str(path);
@@ -281,8 +289,8 @@ static struct loaded_image *load_one(const char *path, const uint8_t *expected_h
   }
 
   /* 1. R-X segment: mapped directly from the immutable file (shared across processes). */
-  void *rx =
-      sys_mmap(base, hdr_copy.ro_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, (int)fd, 0);
+  void *rx = sys_mmap(base, hdr_copy.ro_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED,
+                      (int)fd, (long)img_off);
   if (sys_mmap_failed(rx)) {
     sys_close((int)fd);
     die("mmap R-X segment failed");
@@ -290,7 +298,7 @@ static struct loaded_image *load_one(const char *path, const uint8_t *expected_h
 
   /* Validate the full header now that the whole R-X region is mapped. */
   const struct storeld_header *hdr = (const struct storeld_header *)base;
-  if (!validate_header(base, hdr, fsize)) {
+  if (!validate_header(base, hdr, img_size)) {
     sys_close((int)fd);
     err_str("storeld-run: invalid or incompatible image header: ");
     err_str(path);
@@ -315,7 +323,7 @@ static struct loaded_image *load_one(const char *path, const uint8_t *expected_h
       uint32_t data_len = hdr->file_size - hdr->rw_off;
       data_pages = (data_len + STORELD_PAGE_SIZE - 1u) & ~(STORELD_PAGE_SIZE - 1u);
       void *rw = sys_mmap(base + hdr->rw_off, data_pages, PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_FIXED, (int)fd, hdr->rw_off);
+                          MAP_PRIVATE | MAP_FIXED, (int)fd, (long)(img_off + hdr->rw_off));
       if (sys_mmap_failed(rw)) {
         sys_close((int)fd);
         die("mmap .data failed");
