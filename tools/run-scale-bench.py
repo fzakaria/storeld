@@ -53,7 +53,7 @@ def main() -> None:
         libs = case["libs"]
         elf_now = [case["elfNow"]]
         elf_lazy = [case["elfLazy"]]
-        storeld_cmd = [case["storeldRun"], case["storeldRoot"]]
+        storeld_cmd = [case["storeldRoot"]]
 
         # Correctness check: both ELF and storeld compute the exact same checksum across all symbols.
         acc_elf = subprocess.run(elf_now, check=True, capture_output=True, text=True).stdout.strip()

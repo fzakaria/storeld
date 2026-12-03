@@ -1,65 +1,80 @@
 # storeld Specification
 
-storeld is a store-path binary format, linker (`storeld`), and freestanding Linux
-loader (`storeld-run`) for `x86_64` and `aarch64`. It makes an immutable Nix store
-path—rather than an individual symbol—the unit of dynamic linkage, reducing
-load-time work from $O(\text{imported symbols})$ to $O(\text{referenced store paths})$.
+storeld is a store-path-linked ELF convention (`.storeld` section + `PT_STORELD`
+program header), linker wrapper (`storeld` / `storeld-cc`), and freestanding
+Linux ELF interpreter (`storeld-run`) for `x86_64` and `aarch64`. It makes an
+immutable Nix store path—rather than an individual symbol—the unit of dynamic
+linkage, reducing load-time work from $O(\text{imported symbols})$ to
+$O(\text{referenced store paths})$ while keeping every binary a standard Linux
+ELF64 PIE/DSO.
 
-This document specifies the binary format, the stub ABI, and the loader
-semantics. [design.md](design.md) explains the motivation, measurements,
-tradeoffs, and future hardware outlook.
+This document specifies the ELF layout, the `.storeld` metadata header, the stub
+ABI, and the loader semantics. [design.md](design.md) explains the motivation,
+measurements, tradeoffs, and future hardware outlook.
 
 ## Terms
 
 Store path
-: An immutable output directory under `/nix/store`. An storeld derivation places
-one flat image file in its `out` output (`lib/<name>.sld`), so
-`nix-store --query --references` reports the exact dependency graph stored in
-the image header.
+: An immutable output directory under `/nix/store`. A storeld derivation places
+a library ELF in `lib/<name>.so` or an executable ELF in `bin/<name>` (with
+`PT_INTERP = storeld-run`), so `nix-store --query --references` reports the
+exact dependency graph embedded in `.storeld` (plus `storeld-run` for
+executables).
 
 Image
-: One store path compiled to a page-aligned, position-independent flat memory
-image (`STORELD1`), defined in [include/storeld/image.h](../include/storeld/image.h).
+: One store path compiled to a standard Linux ELF64 `ET_DYN` (PIE/DSO) carrying
+a read-only `.storeld` section located by `STORELD_PT_STORELD` (`0x6574534c`),
+defined in [include/storeld/image.h](../include/storeld/image.h).
 
 Identity
-: The SHA-256 digest of an image's file bytes `[0, file_size)`.
+: The SHA-256 digest of the ELF image's complete file bytes on disk.
 
 Reference (slot)
-: A pair `(sha256, path)` naming a referenced `.sld` image in `/nix/store`.
+: A pair `(sha256, path)` naming a referenced `.so` ELF in `/nix/store`.
 References are numbered from `0`; the index is the reference's _slot_.
 
 Import
-: A build-time resolved callee `(slot, offset, name_off)`. Both `slot` and
-`offset` are constants fixed when the importing store path is built.
+: A build-time resolved callee `(slot, offset, name_off)`. `slot` is the
+reference index and `offset` is the callee's ELF virtual address (offset from
+the referenced ELF's runtime load base), both fixed at build time.
 
 Export
-: A pair `(offset, name_off)` recording the byte offset of a function offered
-to downstream store paths at build time.
+: A pair `(offset, name_off)` recording the offset of an exported function
+relative to `__storeld_header`, read by downstream store paths at build time.
 
-## Image layout
+## ELF layout
 
-Every image is linked at virtual address `0`, so every symbol value equals its
-byte offset from the image's runtime base address. All segment boundaries are
-aligned to `STORELD_PAGE_SIZE` (`4096` bytes):
+Every image is linked with `ld.lld -pie --no-dynamic-linker -z max-page-size=4096`
+and either `tools/image.ld` (libraries) or `tools/exec.ld` (executables). All
+dynamic linker sections (`.dynamic`, `.dynsym`, `.dynstr`, `.gnu.hash`, `.hash`,
+`.rela.*`, `.got`, `.plt`) are absent.
 
-| Virtual range                         | Permissions           | Backing                      | Contents                                                                       |
-| ------------------------------------- | --------------------- | ---------------------------- | ------------------------------------------------------------------------------ |
-| `[0, ro_size)`                        | `PROT_READ \| EXEC`   | File (`[0, ro_size)`)        | Header, `refs[]`, `imports[]`, `exports[]`, strings, stubs, `.text`, `.rodata` |
-| `[slots_off, slots_off + slots_size)` | `RW` then `PROT_READ` | Anonymous (when `nrefs > 0`) | `uint64_t __storeld_slot_bases[nrefs]` (absent when `nrefs == 0`)              |
-| `[rw_off, file_size)`                 | `PROT_READ \| WRITE`  | File (`[rw_off, file_size)`) | Initialized `.data` (absent when `.data` is empty)                             |
-| `[ALIGN(file_size), mem_size)`        | `PROT_READ \| WRITE`  | Anonymous                    | Zero-initialized `.bss`                                                        |
+| Program header              | Permissions            | Backing                   | Contents                                                                        |
+| --------------------------- | ---------------------- | ------------------------- | ------------------------------------------------------------------------------- |
+| `PT_PHDR`                   | `R--`                  | File                      | ELF program header table (used to derive load base under `PT_INTERP`)           |
+| `PT_INTERP` (exec only)     | `R--`                  | File (`.interp`)          | `/nix/store/.../bin/storeld-run`                                                |
+| `PT_LOAD` (`ro`)            | `R-X`                  | File (offset `0`, shared) | ELF headers, `.interp`, `.storeld`, `.text.storeld.imports`, `.text`, `.rodata` |
+| `PT_LOAD` (`slots`)         | `RW-` then `PROT_READ` | Anonymous (`p_filesz=0`)  | `uint64_t __storeld_slot_bases[nrefs]` (omitted when `nrefs == 0`)              |
+| `PT_LOAD` (`rw`)            | `RW-`                  | File + anonymous `.bss`   | Ordinary writable `.data` and `.bss` (omitted when empty)                       |
+| `PT_STORELD` (`0x6574534c`) | `R--`                  | File (inside `ro`)        | `struct storeld_header`, `refs[]`, `imports[]`, `exports[]`, string table       |
+| `PT_GNU_STACK`              | `RW-`                  | —                         | Non-executable stack                                                            |
 
-Key invariants enforced by `storeld seal` and `storeld-run`:
+Every offset stored inside `struct storeld_header` (`slots_off`, `entry`,
+`refs_off`, `imports_off`, `exports_off`, `name_off`, `ref.path_off`,
+`import.name_off`, `export.offset`, `export.name_off`) is relative to
+`__storeld_header`, making every link-time offset 100% PIC-safe under `-pie`
+with zero load-time relocations.
 
+Key invariants enforced by `storeld-run`:
+
+- ELF64 little-endian, host `e_machine` (`EM_X86_64 = 62`, `EM_AARCH64 = 183`),
+  at least one `PT_LOAD` and one `PT_STORELD`.
 - `magic == "STORELD1"`, `arch` matches host (`1` = `x86_64`, `2` = `aarch64`).
-- `ro_size > 0` and `ro_size % 4096 == 0`, `slots_size % 4096 == 0`,
-  `rw_off % 4096 == 0`, and `ro_size + slots_size == rw_off`.
-- If `nrefs > 0`: `slots_off == ro_size` and `slots_size >= nrefs * 8`.
-  If `nrefs == 0`: `slots_off == 0` and `slots_size == 0` (zero linkage pages).
-- `ro_size <= file_size <= mem_size`. When `.data` is empty, `file_size == ro_size`
-  so the file on disk does not store zero padding for `.storeld.slots`.
+- `slots_size % 4096 == 0`. If `nrefs > 0`, `slots_off != 0`,
+  `slots_size >= nrefs * 8`, and `(&hdr + slots_off)` is page-aligned. If
+  `nrefs == 0`, `slots_off == 0` and `slots_size == 0` (zero slot pages).
 - Every table (`refs`, `imports`, `exports`) and every NUL-terminated string
-  (`name_off`, `refs[i].path_off`) lies strictly inside `[0, ro_size)`.
+  (`name_off`, `refs[i].path_off`) lies strictly inside `[0, pt_storeld.p_filesz)`.
 
 ## Stock-ISA import stubs
 
@@ -75,12 +90,12 @@ Uses `r11` (caller-saved scratch register, unused for arguments or return values
 ```asm
 foo:
     movq  __storeld_slot_bases + slot*8(%rip), %r11
-    addq  $offset, %r11          # omitted if offset == 0
+    addq  $offset, %r11          # target ELF vaddr (omitted if offset == 0)
     jmpq  *%r11
 ```
 
-Size: 17 bytes (aligned to 16 bytes), 3 instructions, 1 L1-hot load from the
-current image's slot base table.
+Size: 17 bytes, 3 instructions, 1 L1-hot load from the current image's slot base
+table.
 
 ### `aarch64` (AAPCS64)
 
@@ -100,8 +115,8 @@ Size: 16 bytes (`offset < 4096`), 20 bytes (`offset < 65536`), or 24 bytes
 
 ## Relocations
 
-An storeld image is never patched at load time (only the separate `.storeld.slots`
-page is populated). Therefore:
+A storeld ELF image is never patched at load time (only the separate
+`.storeld.slots` page is populated). Therefore:
 
 - Intra-image code and data references use PC-relative addressing (`-fPIE -fvisibility=hidden`).
 - Cross-image function calls bind statically at build time to the local stub in
@@ -112,30 +127,40 @@ page is populated). Therefore:
 
 ## Loader semantics (`storeld-run`)
 
-`storeld-run [--verify] [--stats] <root.sld> [args...]` executes a root image:
+`storeld-run` is itself a relocation-free static-PIE ELF (`ET_DYN`, zero dynamic
+relocations) and runs in two modes:
 
-1. **Closure discovery (BFS).** Opens `root.sld`, maps its header, and walks
-   every `refs[s].path` transitively, deduplicating shared store paths (such as
-   `libc` in diamond dependency graphs).
+- **Native `PT_INTERP` (`AT_BASE != 0`):** Linux maps the executable ELF and
+  invokes `storeld-run` directly. `storeld-run` derives the root executable's
+  load base from `AT_PHDR` and `PT_PHDR` and reads `PT_STORELD` straight from
+  memory without reopening the root binary. (`STORELD_VERIFY=1` /
+  `STORELD_STATS=1` enable verification or stats via environment variables.)
+- **Direct CLI (`AT_BASE == 0`):** `storeld-run [--verify] [--stats] <root-elf> [args...]`
+  opens and maps the root ELF itself (allowing `--verify` to hash the root file
+  as well as every dependency).
+
+In both modes:
+
+1. **Closure discovery (BFS).** Walks every `refs[s].path` transitively,
+   deduplicating shared store paths (such as `libc` in diamond dependency graphs).
 2. **Optional cryptographic verification (`--verify`).** Computes SHA-256 over
-   each image's file bytes `[0, file_size)` and checks it against the parent's
-   `refs[s].hash`. Any mismatch aborts with exit code `126` before user code runs.
-3. **Mapping.** For each image, reserves `[0, mem_size)` via anonymous
-   `PROT_NONE` `mmap` (preserving full Linux ASLR), maps `[0, ro_size)` as
-   `PROT_READ | PROT_EXEC` directly from the immutable file, maps `.storeld.slots`
-   (if `nrefs > 0`) as anonymous `PROT_READ | PROT_WRITE`, and maps `.data`/`.bss`
-   (if `mem_size > rw_off`).
+   each ELF file on disk and checks it against the parent's `refs[s].hash`. Any
+   mismatch aborts with exit code `126` before user code runs.
+3. **Mapping.** For each referenced ELF, reserves `[0, max_end)` via anonymous
+   `PROT_NONE` `mmap` (preserving full Linux ASLR) and maps every `PT_LOAD`
+   segment with its ELF permissions (`R-X` file-backed and shared, `RW-`
+   anonymous `.storeld.slots`, `RW-` `.data`/`.bss`).
 4. **$O(\text{store paths})$ binding.** For each image with `nrefs > 0`, writes
    `__storeld_slot_bases[s] = refs[s]->base` for `0 <= s < nrefs` and immediately
    calls `mprotect(__storeld_slot_bases, slots_size, PROT_READ)`.
-5. **Execution.** Invokes `((int (*)(int, char **))(root->base + root->hdr->entry))(argc, argv)`
-   and exits with its return status via `exit_group`.
+5. **Execution.** Invokes `entry(argc, argv)` and exits with its return status
+   via `exit_group`.
 
 ## Auditing and diffing
 
-- `storeld audit [--json] [--all] <image...>` prints each image's architecture,
-  SHA-256, segment layout, import-to-slot compression ratio, references,
-  imports, and exports.
-- `storeld diff <old.sld> <new.sld>` compares two builds of a store path and
+- `storeld audit [--json] [--all] <elf...>` prints each ELF's architecture,
+  SHA-256, `PT_INTERP`, segment layout, import-to-slot compression ratio,
+  references, imports, and exports.
+- `storeld diff <old.so> <new.so>` compares two builds of a store path and
   reports size delta, added/removed/changed references, and added/removed
   imports and exports.

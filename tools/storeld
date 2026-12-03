@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""storeld: store-path linker for immutable Nix binaries on Linux (x86_64 & aarch64).
+"""storeld: store-path linker for immutable Nix ELF binaries on Linux (x86_64 & aarch64).
 
-A store path is linked once against its already-built references. Because
-references in /nix/store are immutable, every imported symbol resolves at
-build time to a constant (slot, offset) pair, reducing load-time work from
-O(imported symbols) to O(referenced store paths):
+A store path is linked once against its already-built references into a standard
+Linux ELF64 PIE/DSO carrying a .storeld metadata section (PT_STORELD) and, for
+executables, PT_INTERP = storeld-run. Because references in /nix/store are
+immutable, every imported symbol resolves at build time to a constant
+(slot, offset) pair, reducing load-time work from O(imported symbols) to
+O(referenced store paths):
 
-    glue      emit assembly for the header, slot base table, and stock-ISA
-              import stubs (x86_64 or aarch64)
-    seal      pad and validate the flat binary image produced by objcopy
+    glue      emit assembly for .interp, .storeld, slot table, and stock-ISA stubs
     check     reject object files with load-time absolute relocations
-    audit     inspect store-path images: hashes, references, imports, exports
+    audit     inspect store-path ELF images: hashes, references, imports, exports
     diff      diff the references, imports, exports, and sizes of two versions
 
-The binary format is specified in include/storeld/image.h.
+The .storeld section format is specified in include/storeld/image.h.
 """
 
 import argparse
@@ -29,8 +29,19 @@ from pathlib import Path
 IMAGE_MAGIC = b"STORELD1"
 PAGE_SIZE = 4096
 
-# struct storeld_header: 8-byte magic + sixteen uint32_t fields (72 bytes).
-HEADER = struct.Struct("<8s16I")
+# ELF64 constants and structs.
+ELF_MAGIC = b"\x7fELF"
+PT_LOAD = 1
+PT_INTERP = 3
+PT_STORELD = 0x6574534C
+PF_X = 1
+PF_W = 2
+
+ELF64_EHDR = struct.Struct("<16sHHIQQQIHHHHHH")
+ELF64_PHDR = struct.Struct("<IIQQQQQQ")
+
+# struct storeld_header: 8-byte magic + twelve uint32_t fields (56 bytes).
+HEADER = struct.Struct("<8s12I")
 # struct storeld_ref: 32-byte SHA-256 + uint32_t path_off.
 REF = struct.Struct("<32sI")
 # struct storeld_import: slot (u16), flags (u16), offset (u32), name_off (u32).
@@ -91,19 +102,19 @@ class Export:
 
 @dataclass
 class Image:
-    """One parsed storeld store-path image."""
+    """One parsed storeld ELF image."""
 
     data: bytes
     arch: Arch
     flags: int
     file_size: int
-    mem_size: int
     ro_size: int
     slots_off: int
     slots_size: int
-    rw_off: int
+    rw_size: int
     entry: int
     name: str
+    interp: str | None = None
     refs: list[Ref] = field(default_factory=list)
     imports: list[Import] = field(default_factory=list)
     exports: list[Export] = field(default_factory=list)
@@ -125,22 +136,65 @@ def string_at(data: bytes, offset: int) -> str:
 
 
 def parse_image(data: bytes) -> Image:
-    if data.startswith(b"#!") and len(data) >= PAGE_SIZE:
-        data = data[PAGE_SIZE:]
-    if len(data) < HEADER.size:
-        raise ValueError("shorter than an image header")
+    if len(data) < ELF64_EHDR.size or data[:4] != ELF_MAGIC:
+        raise ValueError("not an ELF file")
+    if data[4] != 2 or data[5] != 1:
+        raise ValueError("not a 64-bit little-endian ELF")
+
+    (
+        _e_ident,
+        _e_type,
+        _e_machine,
+        _e_version,
+        _e_entry,
+        e_phoff,
+        _e_shoff,
+        _e_flags,
+        _e_ehsize,
+        e_phentsize,
+        e_phnum,
+        _e_shentsize,
+        _e_shnum,
+        _e_shstrndx,
+    ) = ELF64_EHDR.unpack_from(data, 0)
+
+    if e_phentsize < ELF64_PHDR.size or e_phoff + e_phnum * e_phentsize > len(data):
+        raise ValueError("truncated ELF program headers")
+
+    pt_storeld: tuple[int, int, int] | None = None
+    interp: str | None = None
+    ro_size = 0
+    total_rw = 0
+
+    for i in range(e_phnum):
+        p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = (
+            ELF64_PHDR.unpack_from(data, e_phoff + i * e_phentsize)
+        )
+        if p_type == PT_STORELD:
+            pt_storeld = (p_offset, p_vaddr, p_filesz)
+        elif p_type == PT_INTERP and p_filesz > 0:
+            interp = data[p_offset : p_offset + p_filesz].rstrip(b"\0").decode()
+        elif p_type == PT_LOAD and p_memsz > 0:
+            aligned = (p_memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+            if p_flags & PF_X:
+                ro_size += aligned
+            elif p_flags & PF_W:
+                total_rw += aligned
+
+    if pt_storeld is None:
+        raise ValueError("ELF has no PT_STORELD (.storeld) program header")
+
+    pt_off, pt_vaddr, pt_filesz = pt_storeld
+    if pt_filesz < HEADER.size or pt_off + pt_filesz > len(data):
+        raise ValueError("truncated .storeld section")
 
     (
         magic,
         arch_raw,
         flags,
-        file_size,
-        mem_size,
-        ro_size,
-        slots_off,
+        slots_rel,
         slots_size,
-        rw_off,
-        entry,
+        entry_rel,
         nrefs,
         refs_off,
         nimports,
@@ -148,35 +202,37 @@ def parse_image(data: bytes) -> Image:
         nexports,
         exports_off,
         name_off,
-    ) = HEADER.unpack_from(data)
+    ) = HEADER.unpack_from(data, pt_off)
     if magic != IMAGE_MAGIC:
-        raise ValueError("not a storeld image")
+        raise ValueError("invalid STORELD1 magic in .storeld section")
 
     image = Image(
         data=data,
         arch=Arch(arch_raw),
         flags=flags,
-        file_size=file_size,
-        mem_size=mem_size,
+        file_size=len(data),
         ro_size=ro_size,
-        slots_off=slots_off,
+        slots_off=(pt_vaddr + slots_rel) if slots_size > 0 else 0,
         slots_size=slots_size,
-        rw_off=rw_off,
-        entry=entry,
-        name=string_at(data, name_off),
+        rw_size=max(0, total_rw - slots_size),
+        entry=(pt_vaddr + entry_rel) if entry_rel != 0 else 0,
+        name=string_at(data, pt_off + name_off),
+        interp=interp,
     )
 
     for i in range(nrefs):
-        digest, path_off = REF.unpack_from(data, refs_off + i * REF.size)
-        image.refs.append(Ref(digest, string_at(data, path_off)))
+        digest, path_off = REF.unpack_from(data, pt_off + refs_off + i * REF.size)
+        image.refs.append(Ref(digest, string_at(data, pt_off + path_off)))
 
     for i in range(nimports):
-        slot, _, offset, symbol_off = IMPORT.unpack_from(data, imports_off + i * IMPORT.size)
-        image.imports.append(Import(slot, offset, string_at(data, symbol_off)))
+        slot, _, offset, symbol_off = IMPORT.unpack_from(
+            data, pt_off + imports_off + i * IMPORT.size
+        )
+        image.imports.append(Import(slot, offset, string_at(data, pt_off + symbol_off)))
 
     for i in range(nexports):
-        offset, symbol_off = EXPORT.unpack_from(data, exports_off + i * EXPORT.size)
-        image.exports.append(Export(offset, string_at(data, symbol_off)))
+        rel_offset, symbol_off = EXPORT.unpack_from(data, pt_off + exports_off + i * EXPORT.size)
+        image.exports.append(Export(pt_vaddr + rel_offset, string_at(data, pt_off + symbol_off)))
 
     return image
 
@@ -300,37 +356,42 @@ def glue_assembly(
     imports: list[Import],
     exports: list[str],
     entry: str | None,
+    interp: str | None,
 ) -> str:
     strings = Strings()
-    entry_value = entry if entry else "0"
+    entry_expr = f"{entry} - __storeld_header" if entry else "0"
 
-    lines = [
-        "# Generated by storeld glue. Do not edit.",
-        "",
-        '    .section .storeld.header, "a", @progbits',
+    lines = ["# Generated by storeld glue. Do not edit.", ""]
+
+    if interp:
+        escaped = interp.replace("\\", "\\\\").replace('"', '\\"')
+        lines += [
+            '    .section .interp, "a", @progbits',
+            f'    .asciz "{escaped}"',
+            "",
+        ]
+
+    lines += [
+        '    .section .storeld, "a", @progbits',
         "    .balign 8",
         "    .globl __storeld_header",
         "__storeld_header:",
         f'    .ascii "{IMAGE_MAGIC.decode()}"',
         f"    .4byte {int(arch)}",
         "    .4byte 0",
-        "    .4byte __storeld_file_end",
-        "    .4byte __storeld_mem_end",
-        "    .4byte __storeld_ro_end",
-        "    .4byte __storeld_slots_off",
+        "    .4byte __storeld_slots_off - __storeld_header",
         "    .4byte __storeld_slots_size",
-        "    .4byte __storeld_rw_start",
-        f"    .4byte {entry_value}",
+        f"    .4byte {entry_expr}",
         f"    .4byte {len(refs)}",
-        "    .4byte .Lstoreld_refs",
+        "    .4byte .Lstoreld_refs - __storeld_header",
         f"    .4byte {len(imports)}",
-        "    .4byte .Lstoreld_imports",
+        "    .4byte .Lstoreld_imports - __storeld_header",
         f"    .4byte {len(exports)}",
-        "    .4byte .Lstoreld_exports",
-        f"    .4byte {strings.label(name)}",
+        "    .4byte .Lstoreld_exports - __storeld_header",
+        f"    .4byte {strings.label(name)} - __storeld_header",
     ]
 
-    # References: exact SHA-256 + on-disk image path in /nix/store.
+    # References: exact SHA-256 + on-disk ELF path in /nix/store.
     lines += ["", ".Lstoreld_refs:"]
     for slot, (ref_path, ref) in enumerate(refs):
         digest = ", ".join(f"0x{byte:02x}" for byte in ref.hash)
@@ -338,23 +399,26 @@ def glue_assembly(
         lines += [
             f"    # slot {slot}: {ref_str}",
             f"    .byte {digest}",
-            f"    .4byte {strings.label(ref_str)}",
+            f"    .4byte {strings.label(ref_str)} - __storeld_header",
         ]
 
-    # Imports: (slot, offset), fixed once at build time.
+    # Imports: (slot, target ELF vaddr), fixed once at build time.
     lines += ["", ".Lstoreld_imports:"]
     for index, imported in enumerate(imports):
         lines += [
             f"    # import {index}: {imported.name}",
             f"    .2byte {imported.slot}, 0",
             f"    .4byte 0x{imported.offset:x}",
-            f"    .4byte {strings.label(imported.name)}",
+            f"    .4byte {strings.label(imported.name)} - __storeld_header",
         ]
 
-    # Exports: direct offsets of exported functions (no wrapper thunks needed).
+    # Exports: direct offsets of exported functions relative to __storeld_header.
     lines += ["", ".Lstoreld_exports:"]
     for symbol in exports:
-        lines += [f"    .4byte {symbol}", f"    .4byte {strings.label(symbol)}"]
+        lines += [
+            f"    .4byte {symbol} - __storeld_header",
+            f"    .4byte {strings.label(symbol)} - __storeld_header",
+        ]
 
     lines += ["", *strings.emit()]
 
@@ -416,36 +480,9 @@ def command_glue(args: argparse.Namespace) -> None:
     if args.entry and args.entry not in defined:
         sys.exit(f"storeld: entry {args.entry} is not defined by any object")
 
-    args.output.write_text(glue_assembly(arch, args.name, refs, imports, exports, args.entry))
-
-
-def command_seal(args: argparse.Namespace) -> None:
-    data = args.binary.read_bytes()
-    if len(data) < HEADER.size:
-        sys.exit(f"storeld: {args.binary}: shorter than a header")
-    file_size = HEADER.unpack_from(data)[3]
-
-    if len(data) > file_size:
-        sys.exit(
-            f"storeld: {args.binary}: binary ({len(data)} bytes) is longer than file_size ({file_size})"
-        )
-    data = data.ljust(file_size, b"\0")
-
-    image = parse_image(data)
-    if image.ro_size % PAGE_SIZE != 0 or image.rw_off % PAGE_SIZE != 0:
-        sys.exit(f"storeld: {args.binary}: segments are not page-aligned")
-    if image.ro_size + image.slots_size != image.rw_off:
-        sys.exit(f"storeld: {args.binary}: ro_size + slots_size != rw_off")
-    if image.file_size < image.ro_size or image.mem_size < image.file_size:
-        sys.exit(f"storeld: {args.binary}: sizes do not nest")
-    if args.interp:
-        shebang = f"#!{args.interp}\n".encode()
-        if len(shebang) > 255:
-            sys.exit(f"storeld: interpreter path too long for Linux shebang: {args.interp}")
-        args.output.write_bytes(shebang.ljust(PAGE_SIZE, b"\0") + data)
-        args.output.chmod(0o755)
-    else:
-        args.output.write_bytes(data)
+    args.output.write_text(
+        glue_assembly(arch, args.name, refs, imports, exports, args.entry, args.interp)
+    )
 
 
 def command_check(args: argparse.Namespace) -> None:
@@ -498,8 +535,9 @@ def image_as_json(image: Image) -> dict:
         "fileSize": image.file_size,
         "roSize": image.ro_size,
         "slotsSize": image.slots_size,
-        "memSize": image.mem_size,
+        "rwSize": image.rw_size,
         "entry": image.entry,
+        "interp": image.interp,
         "refs": [{"sha256": ref.hash.hex(), "path": ref.path} for ref in image.refs],
         "imports": [
             {"slot": imp.slot, "offset": imp.offset, "name": imp.name} for imp in image.imports
@@ -517,12 +555,13 @@ def command_audit(args: argparse.Namespace) -> None:
         return
 
     for image in images:
-        rw_bytes = image.mem_size - image.rw_off
         print(f"{image.name}  [{image.arch.label()}]")
         print(f"  sha256   {image.hash.hex()}")
+        if image.interp:
+            print(f"  interp   {image.interp}")
         print(
             f"  layout   {image.ro_size} B R-X, {image.slots_size} B slot-table ({len(image.refs)} slots), "
-            f"{rw_bytes} B RW-, {image.file_size} B on disk"
+            f"{image.rw_size} B RW-, {image.file_size} B on disk"
         )
         print(f"  binding  {len(image.imports)} imports -> {len(image.refs)} load-time slot writes")
 
@@ -614,7 +653,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="storeld", description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
 
-    glue = commands.add_parser("glue", help="emit header, slot base table, and stock-ISA stubs")
+    glue = commands.add_parser("glue", help="emit .interp, .storeld, slot table, and stubs")
     glue.add_argument("--arch", choices=["x86_64", "aarch64"], required=True)
     glue.add_argument("--name", required=True, help="store path of the image being built")
     glue.add_argument(
@@ -622,7 +661,7 @@ def main() -> None:
         type=Path,
         action="append",
         default=[],
-        help="image of a reference; slot numbers follow the order given",
+        help="ELF image of a reference; slot numbers follow the order given",
     )
     glue.add_argument("--export", action="append", default=[], help="function to export")
     glue.add_argument(
@@ -631,26 +670,18 @@ def main() -> None:
         help="export all defined global text symbols",
     )
     glue.add_argument("--entry", help="entry function for a root executable image")
+    glue.add_argument("--interp", help="PT_INTERP path (storeld-run) for an executable ELF")
     glue.add_argument("--nm", default="llvm-nm")
     glue.add_argument("-o", "--output", type=Path, required=True)
     glue.add_argument("objects", type=Path, nargs="*")
     glue.set_defaults(run=command_glue)
-
-    seal = commands.add_parser("seal", help="pad and validate a flat binary image")
-    seal.add_argument("binary", type=Path)
-    seal.add_argument(
-        "--interp",
-        help="prepend a 4096-byte #!<interp> page so Linux can exec the image directly",
-    )
-    seal.add_argument("-o", "--output", type=Path, required=True)
-    seal.set_defaults(run=command_seal)
 
     check = commands.add_parser("check", help="reject objects with load-time absolute relocations")
     check.add_argument("--readelf", default="llvm-readelf")
     check.add_argument("objects", type=Path, nargs="+")
     check.set_defaults(run=command_check)
 
-    audit = commands.add_parser("audit", help="inspect store-path images")
+    audit = commands.add_parser("audit", help="inspect store-path ELF images")
     audit.add_argument("--json", action="store_true", help="emit JSON")
     audit.add_argument("--all", action="store_true", help="print all imports and exports")
     audit.add_argument("images", type=Path, nargs="+")

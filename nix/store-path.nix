@@ -1,12 +1,17 @@
-# Build one Nix store path as an storeld image (x86_64 or aarch64).
+# Build one Nix store path as a store-path-linked Linux ELF64 PIE/DSO (x86_64 or aarch64).
 #
 # References are already built in /nix/store, so every imported symbol
 # resolves at build time to a constant (slot, offset) pair and its stock-ISA
 # stub loads from __storeld_slot_bases[slot].
+#
+# Executables (entry != null) carry PT_INTERP = storeld-run so Linux execs them
+# directly via the kernel ELF loader; libraries are standard ET_DYN .so files
+# carrying a .storeld section (PT_STORELD) and zero .dynsym/.rela.*/.got/.plt.
 {
   pkgs,
   toolchain,
   storeld,
+  storeld-run,
 }:
 {
   name,
@@ -21,7 +26,10 @@
 }:
 let
   inherit (pkgs) lib;
-  image = "lib/${name}.sld";
+  isExec = entry != null;
+  image = if isExec then "bin/${name}" else "lib/${name}.so";
+  linkerScript =
+    if isExec then "${storeld}/share/storeld/exec.ld" else "${storeld}/share/storeld/image.ld";
   includeFlags = map (dir: "-I${dir}") (
     [ ../include ] ++ includes ++ map (ref: "${ref.dev}/include") references
   );
@@ -30,8 +38,8 @@ pkgs.stdenvNoCC.mkDerivation {
   name = "${name}-${toolchain.arch}";
   dontUnpack = true;
 
-  # `out` contains ONLY the image file so `nix-store --query --references`
-  # reflects the exact reference graph embedded in the image header.
+  # `out` contains ONLY the ELF file so `nix-store --query --references`
+  # reflects the exact reference graph embedded in .storeld (plus PT_INTERP).
   outputs = [
     "out"
     "dev"
@@ -72,7 +80,7 @@ pkgs.stdenvNoCC.mkDerivation {
       storeld check --readelf llvm-readelf "''${objects[@]}"
     fi
 
-    # Emit header, slot base table, and stock-ISA import stubs.
+    # Emit .interp (for executables), .storeld metadata, slot table, and stubs.
     storeld glue \
       --arch ${toolchain.arch} \
       --name "$out/${image}" \
@@ -80,14 +88,16 @@ pkgs.stdenvNoCC.mkDerivation {
       ${lib.concatMapStringsSep " " (ref: "--ref ${ref}/${ref.image}") references} \
       ${lib.concatMapStringsSep " " (symbol: "--export ${symbol}") exports} \
       ${lib.optionalString exportAll "--export-all"} \
-      ${lib.optionalString (entry != null) "--entry ${entry}"} \
+      ${lib.optionalString isExec "--entry ${entry} --interp ${storeld-run}/bin/storeld-run"} \
       -o glue.s "''${objects[@]}"
-    clang --target=${toolchain.target} -c -o glue.o glue.s
+    clang --target=${toolchain.target} -fPIE -c -o glue.o glue.s
 
-    # Link at address 0, then extract flat binary bytes.
-    ld.lld -static -nostdlib --build-id=none -e __storeld_header -T ${storeld}/share/storeld/image.ld \
+    # Link directly into a standard Linux ELF64 PIE/DSO with zero dynamic relocations.
+    ld.lld -pie -nostdlib --no-dynamic-linker --build-id=none \
+      -z max-page-size=4096 \
+      -e ${if isExec then entry else "0"} \
+      -T ${linkerScript} \
       -o image.elf glue.o "''${objects[@]}"
-    llvm-objcopy -O binary image.elf image.bin
 
     runHook postBuild
   '';
@@ -95,10 +105,8 @@ pkgs.stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
 
-    mkdir -p $out/lib $dev/include $dev/share/storeld
-    storeld seal image.bin -o $out/${image}
-
-    cp image.elf $dev/share/storeld/image.elf
+    mkdir -p $out/$(dirname ${image}) $dev/include $dev/share/storeld
+    install -m ${if isExec then "755" else "644"} image.elf $out/${image}
     cp glue.s $dev/share/storeld/glue.s
     cp -r self/. $dev/include/
 

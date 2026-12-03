@@ -132,29 +132,32 @@ the referenced image file** next to its `/nix/store` path string.
 To measure the real cost on Linux without glibc initialization noise,
 `nix run .#bench` compiles the **exact same 5,000-symbol C workload** (10
 libraries × 500 exported functions + `libc` + root app) both as standard
-dynamic ELF libraries (`ld-linux-x86-64.so.2`) and as storeld images (`storeld-run`):
+dynamic ELF libraries (`ld-linux-x86-64.so.2`) and as store-path-linked ELF
+binaries (`PT_INTERP = storeld-run`), launching both directly via Linux `execve()`:
 
 | Runtime                                  | Fixups | Closure on disk | Startup (med) |      RSS | Anon RAM |      Dispatch |
 | ---------------------------------------- | -----: | --------------: | ------------: | -------: | -------: | ------------: |
-| ELF + `ld.so` (`BIND_NOW` / Full RELRO)  |  5,004 |      1,187.8 KB |    1,178.4 µs | 1,096 KB |   168 KB |  9.66 ns/call |
-| ELF + `ld.so` (lazy PLT)                 |  5,004 |      1,187.8 KB |      874.8 µs | 1,104 KB |   172 KB | 11.34 ns/call |
-| storeld (`storeld-run`)                  |     11 |        520.0 KB |      369.3 µs |   572 KB |    40 KB | 10.84 ns/call |
-| storeld (`storeld-run --verify` SHA-256) |     11 |        520.0 KB |    2,244.7 µs |   568 KB |    36 KB | 10.46 ns/call |
+| ELF + `ld.so` (`BIND_NOW` / Full RELRO)  |  5,004 |      1,187.8 KB |    1,105.6 µs | 1,096 KB |   164 KB |  9.81 ns/call |
+| ELF + `ld.so` (lazy PLT)                 |  5,004 |      1,187.8 KB |      863.3 µs | 1,096 KB |   168 KB | 11.06 ns/call |
+| storeld (`PT_INTERP = storeld-run`)      |     11 |        808.7 KB |      363.0 µs |   436 KB |    36 KB | 10.14 ns/call |
+| storeld (`storeld-run --verify` SHA-256) |     11 |        808.7 KB |    3,206.2 µs |   440 KB |    40 KB |  9.99 ns/call |
 
 Highlights:
 
-- **Startup:** 3.2× faster than Full RELRO (2.4× faster than lazy PLT), even
-  though ~250 µs of the 369 µs is irreducible Linux `fork+exec` overhead.
+- **Startup:** 3.0× faster than Full RELRO (2.4× faster than lazy PLT), even
+  though ~250 µs of the 363 µs is irreducible Linux `fork+exec` overhead.
   Subtracting `fork+exec`, linking itself drops by roughly an order of
   magnitude.
-- **Memory:** 4.2× less private anonymous/dirty RAM per process (40 KB vs.
-  168 KB) and nearly 2× lower total RSS (572 KB vs. 1,096 KB). On a dense host
+- **Memory:** 4.6× less private anonymous/dirty RAM per process (36 KB vs.
+  164 KB) and 2.5× lower total RSS (436 KB vs. 1,096 KB). On a dense host
   running 100 containers, that difference scales linearly with process count.
-- **Disk & loader footprint:** 2.3× smaller closure on disk (520 KB vs. 1,188
-  KB) because `.dynsym`, `.dynstr`, `.gnu.hash`, `.rela.plt`, and `.got.plt`
-  disappear, and `storeld-run` itself is a **7.7 KB** static binary.
-- **Verification tradeoff:** Hashing 520 KB in userspace (`--verify`) adds
-  ~1.9 ms. On production Linux systems, kernel-cached [fs-verity][fs-verity]
+- **Disk & loader footprint:** 379 KB smaller on disk (808.7 KB vs. 1,187.8 KB)
+  even with full unstripped `.symtab`/`.strtab` kept in both (so `llvm-objdump`
+  and `gdb` work out of the box), because `.dynsym`, `.dynstr`, `.gnu.hash`,
+  `.rela.plt`, and `.got.plt` disappear, and `storeld-run` itself is a **9.9 KB**
+  static-PIE ELF interpreter.
+- **Verification tradeoff:** Hashing 809 KB in userspace (`--verify`) adds
+  ~2.8 ms. On production Linux systems, kernel-cached [fs-verity][fs-verity]
   with [IPE][ipe] verifies pages once in the page cache rather than per launch.
 
 ### Scaling from 1,000 to 200,000 symbols (`nix run .#bench-scale`)
@@ -165,15 +168,16 @@ stays completely flat across a 200× increase in symbols:
 
 | Symbols | Libs | ELF `BIND_NOW` | ELF lazy | storeld | Speedup | ELF Anon RAM | storeld Anon RAM | ELF disk | storeld disk |
 | ------: | ---: | -------------: | -------: | ------: | ------: | -----------: | ---------------: | -------: | -----------: |
-|   1,000 |   40 |        3.04 ms |  2.58 ms | 0.91 ms |    3.3× |       312 KB |            52 KB |   0.5 MB |       0.3 MB |
-|  10,000 |   40 |        4.37 ms |  2.73 ms | 0.98 ms |    4.5× |       380 KB |            52 KB |   4.5 MB |       2.0 MB |
-|  50,000 |   40 |       11.77 ms |  3.48 ms | 0.97 ms |   12.1× |       696 KB |            52 KB |  22.2 MB |       9.2 MB |
-| 200,000 |   40 |       45.13 ms |  5.34 ms | 0.97 ms |   46.6× |     1,868 KB |            56 KB |  88.5 MB |      36.7 MB |
+|   1,000 |   40 |        2.84 ms |  2.54 ms | 0.94 ms |    3.0× |       312 KB |            56 KB |   0.5 MB |       0.5 MB |
+|  10,000 |   40 |        4.30 ms |  2.78 ms | 0.79 ms |    5.4× |       376 KB |            60 KB |   4.5 MB |       3.8 MB |
+|  50,000 |   40 |       12.25 ms |  3.46 ms | 0.84 ms |   14.6× |       696 KB |            60 KB |  22.2 MB |      18.3 MB |
+| 200,000 |   40 |       43.38 ms |  5.82 ms | 0.88 ms |   49.1× |     1,868 KB |            60 KB |  88.5 MB |      73.0 MB |
 
-At 200,000 symbols, `storeld` starts **46.6× faster** than Full RELRO (and
-**5.5× faster** than lazy PLT, even though lazy PLT resolves zero symbols in
-`noop`), uses **33.4× less private anonymous RAM** (56 KB vs. 1,868 KB), and
-saves **51.8 MB on disk**.
+At 200,000 symbols, `storeld` starts **49.1× faster** than Full RELRO (and
+**6.6× faster** than lazy PLT, even though lazy PLT resolves zero symbols in
+`noop`), uses **31.1× less private anonymous RAM** (60 KB vs. 1,868 KB), and
+saves **15.5 MB on disk** even while keeping full unstripped `.symtab`/`.strtab`
+for `objdump` and `gdb`.
 
 ## Built-in security & auditability
 

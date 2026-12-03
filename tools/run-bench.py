@@ -131,7 +131,7 @@ def main() -> None:
         ("ELF + ld.so (lazy PLT)", [str(args.elf_lazy)], elf_relocs, total_bytes(elf_files_lazy)),
         (
             "storeld (storeld-run)",
-            [str(args.storeld_run), str(args.storeld_root)],
+            [str(args.storeld_root)],
             storeld_slot_writes,
             total_bytes(storeld_files),
         ),

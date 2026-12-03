@@ -1,56 +1,61 @@
 /*
- * Architecture-neutral linker script for one storeld store-path image.
+ * Linker script for a storeld shared library ELF (ET_DYN, no PT_INTERP).
  *
- * Linked at address 0 so every symbol's value equals its byte offset in
- * the image. Three page-aligned regions keep code 100% shared and linkage
- * strictly read-only after load:
- *
- *   [0, __storeld_ro_end)         R-X  header, stubs, .text, .rodata
- *   [__storeld_slots_start, ...)  R--  __storeld_slot_bases[nrefs] (mprotect'd RO)
- *   [__storeld_rw_start, ...)     RW-  .data and .bss
+ * Produces a standard Linux ELF64 shared object with:
+ *   - PT_LOAD (R-X): ELF headers, .storeld metadata, import stubs, .text, .rodata
+ *   - PT_LOAD (RW-, p_filesz=0): .storeld.slots (omitted when nrefs == 0)
+ *   - PT_LOAD (RW-): .data and .bss (omitted when empty)
+ *   - PT_STORELD (0x6574534c): points directly to .storeld
+ *   - PT_GNU_STACK (RW-): non-executable stack
+ *   - Zero .dynamic, .dynsym, .rela.*, .got, or .plt sections.
  */
 PAGE_SIZE = 4096;
 
+PHDRS
+{
+  phdr    PT_PHDR      PHDRS;
+  ro      PT_LOAD      FILEHDR PHDRS FLAGS(5);
+  slots   PT_LOAD      FLAGS(6);
+  rw      PT_LOAD      FLAGS(6);
+  storeld 0x6574534c   FLAGS(4);
+  stack   PT_GNU_STACK FLAGS(6);
+}
+
 SECTIONS
 {
-  . = 0;
+  . = SIZEOF_HEADERS;
 
-  .storeld.header : { KEEP(*(.storeld.header)) }
+  .storeld : ALIGN(8) { KEEP(*(.storeld)) } :ro :storeld
 
-  .text : {
+  .text : ALIGN(16) {
     *(.text.storeld.imports)
     *(.text .text.*)
-  }
+  } :ro
 
-  .rodata : { *(.rodata .rodata.* .srodata .srodata.*) }
+  .rodata : { *(.rodata .rodata.* .srodata .srodata.*) } :ro
 
   . = ALIGN(PAGE_SIZE);
-  __storeld_ro_end = .;
 
-  .storeld.slots (NOLOAD) : {
+  .storeld.slots (NOLOAD) : ALIGN(PAGE_SIZE) {
     __storeld_slots_start = .;
     KEEP(*(.storeld.slots))
     . = ALIGN(PAGE_SIZE);
     __storeld_slots_end = .;
-  }
+  } :slots
 
   . = ALIGN(PAGE_SIZE);
-  __storeld_rw_start = .;
 
-  .data : { *(.data .data.* .sdata .sdata.*) }
-  __storeld_data_end = .;
+  .data : ALIGN(PAGE_SIZE) { *(.data .data.* .sdata .sdata.*) } :rw
 
   .bss (NOLOAD) : {
     *(.bss .bss.* .sbss .sbss.* COMMON)
-    . = ALIGN(PAGE_SIZE);
-  }
-  __storeld_mem_end = .;
+  } :rw
 
   __storeld_slots_size = __storeld_slots_end - __storeld_slots_start;
-  __storeld_slots_off = (__storeld_slots_size > 0) ? __storeld_slots_start : 0;
-  __storeld_file_end = (__storeld_data_end > __storeld_rw_start) ? __storeld_data_end : __storeld_ro_end;
+  __storeld_slots_off = (__storeld_slots_size > 0) ? __storeld_slots_start : __storeld_header;
 
   /DISCARD/ : {
+    *(.dynamic) *(.dynsym) *(.dynstr) *(.gnu.hash) *(.hash) *(.rela.*)
     *(.comment)
     *(.eh_frame*)
     *(.note.*)

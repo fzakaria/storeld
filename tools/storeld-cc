@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """storeld-cc: drop-in C compiler/linker wrapper for stdenv.mkDerivation builds.
 
-Accepts standard cc flags (-c, -shared, -o, -I, -L, -l) and builds immutable
-STORELD1 store-path libraries (.so/.sld) and directly executable #!storeld-run
-binaries with stock clang and lld.
+Accepts standard cc flags (-c, -shared, -o, -I, -L, -l) and builds standard
+Linux ELF64 PIE/DSO binaries linked by store path (carrying .storeld and, for
+executables, PT_INTERP = storeld-run) using stock clang and lld.
 """
 
 import os
@@ -21,10 +21,9 @@ def run(cmd: list[str]) -> None:
 
 def find_lib(name: str, search_dirs: list[Path]) -> Path:
     for d in search_dirs:
-        for ext in (".so", ".sld"):
-            cand = d / f"lib{name}{ext}"
-            if cand.is_file():
-                return cand.resolve()
+        cand = d / f"lib{name}.so"
+        if cand.is_file():
+            return cand.resolve()
     sys.exit(f"storeld-cc: cannot find -l{name} in {[str(d) for d in search_dirs]}")
 
 
@@ -33,6 +32,7 @@ def main() -> None:
     target = os.environ.get("STORELD_TARGET", "x86_64-unknown-linux-gnu")
     resource_dir = os.environ["STORELD_RESOURCE_DIR"]
     image_ld = os.environ["STORELD_IMAGE_LD"]
+    exec_ld = os.environ["STORELD_EXEC_LD"]
     interp = os.environ["STORELD_INTERP"]
 
     env_includes = [p for p in os.environ.get("STORELD_INCLUDE_DIRS", "").split(":") if p]
@@ -106,7 +106,7 @@ def main() -> None:
     search_dirs = lib_dirs + env_libdirs
     ref_paths = [find_lib(lib_name, search_dirs) for lib_name in libs]
 
-    # Use the final $out path in the header when building inside a Nix derivation.
+    # Use the final $out path in .storeld when building inside a Nix derivation.
     nix_out = os.environ.get("out")
     if nix_out:
         subdir = "lib" if shared else "bin"
@@ -135,8 +135,6 @@ def main() -> None:
 
         glue_s = str(tmp_dir / "glue.s")
         glue_o = str(tmp_dir / "glue.o")
-        elf = str(tmp_dir / "image.elf")
-        raw = str(tmp_dir / "image.bin")
 
         glue_cmd = [
             "storeld",
@@ -152,36 +150,34 @@ def main() -> None:
             glue_s,
         ]
         if not shared:
-            glue_cmd += ["--entry", "main"]
+            glue_cmd += ["--entry", "main", "--interp", interp]
         for ref in ref_paths:
             glue_cmd += ["--ref", str(ref)]
         glue_cmd += objects
         run(glue_cmd)
 
-        run(["clang", f"--target={target}", "-c", "-o", glue_o, glue_s])
-        run(
-            [
-                "ld.lld",
-                "-static",
-                "-nostdlib",
-                "--build-id=none",
-                "-e",
-                "__storeld_header",
-                "-T",
-                image_ld,
-                "-o",
-                elf,
-                glue_o,
-                *objects,
-            ]
-        )
-        run(["llvm-objcopy", "-O", "binary", elf, raw])
-
+        run(["clang", f"--target={target}", "-fPIE", "-c", "-o", glue_o, glue_s])
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        seal_cmd = ["storeld", "seal", raw, "-o", str(out_path)]
+        ld_cmd = [
+            "ld.lld",
+            "-pie",
+            "-nostdlib",
+            "--no-dynamic-linker",
+            "--build-id=none",
+            "-z",
+            "max-page-size=4096",
+            "-e",
+            "0" if shared else "main",
+            "-T",
+            image_ld if shared else exec_ld,
+            "-o",
+            str(out_path),
+            glue_o,
+            *objects,
+        ]
+        run(ld_cmd)
         if not shared:
-            seal_cmd += ["--interp", interp]
-        run(seal_cmd)
+            out_path.chmod(0o755)
 
 
 if __name__ == "__main__":

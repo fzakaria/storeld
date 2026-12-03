@@ -24,6 +24,7 @@ pkgs.makeSetupHook
       target = toolchain.target;
       inherit resourceDir;
       imageLd = "${storeld}/share/storeld/image.ld";
+      execLd = "${storeld}/share/storeld/exec.ld";
       interp = "${storeld-run}/bin/storeld-run";
     };
   }
@@ -33,6 +34,7 @@ pkgs.makeSetupHook
       export STORELD_TARGET="@target@"
       export STORELD_RESOURCE_DIR="@resourceDir@"
       export STORELD_IMAGE_LD="@imageLd@"
+      export STORELD_EXEC_LD="@execLd@"
       export STORELD_INTERP="@interp@"
       export dontFixup=1
 

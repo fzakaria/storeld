@@ -1,25 +1,22 @@
 /*
- * The on-disk and in-memory format of one Nix store path as an storeld image.
+ * The .storeld metadata section format for store-path-linked ELF binaries.
  *
- * Instead of ELF dynamic linking (symbol tables, hash tables, per-symbol GOT
- * entries patched by ld.so at every startup), an storeld image links at the
- * granularity of a store path:
+ * Every storeld library or executable is a standard Linux PIE/DSO ELF64 file
+ * (ET_DYN) with zero .dynsym, zero .rela.plt, zero .got, and zero ld.so:
  *
- *   1. [0, ro_size)              R-X  Header, references (SHA-256 + Nix store
- *                                     path), immutable import/export tables,
- *                                     import stubs, .text, .rodata. Mapped
- *                                     read-only and shared across all processes.
- *   2. [slots_off, slots_off +   R--  One 8-byte base address per referenced
- *       slots_size)                   store path (NOT per symbol). Written once
- *                                     at load time, then mprotect'd PROT_READ
- *                                     before any user code runs. Absent when
- *                                     nrefs == 0.
- *   3. [rw_off, mem_size)        RW-  Ordinary writable .data and .bss.
+ *   - Executables carry PT_INTERP = /nix/store/.../bin/storeld-run so the
+ *     Linux kernel maps them and invokes storeld-run natively on execve().
+ *   - A custom OS-specific program header (STORELD_PT_STORELD) locates the
+ *     read-only .storeld section inside the first R-X PT_LOAD segment.
+ *   - All offsets inside struct storeld_header (and its child tables) are
+ *     relative to __storeld_header so every link-time offset is 100% PIC-safe.
+ *   - When nrefs > 0, .storeld.slots sits in its own page-aligned RW PT_LOAD
+ *     segment (p_filesz = 0, zero bytes on disk), populated once with one
+ *     8-byte base pointer per referenced store path and immediately mprotect'd
+ *     PROT_READ before any user instruction executes.
  *
  * Load-time work scales with O(store paths), not O(imported symbols).
- * The identity of an image is the SHA-256 of its file bytes [0, file_size).
- * Because the header embeds the SHA-256 of every reference, the root hash
- * cryptographically pins every byte of its closure.
+ * The identity of an image is the SHA-256 of its entire ELF file on disk.
  */
 #ifndef STORELD_IMAGE_H
 #define STORELD_IMAGE_H
@@ -30,6 +27,9 @@
 #define STORELD_MAGIC_SIZE 8
 #define STORELD_HASH_SIZE 32
 #define STORELD_PAGE_SIZE 4096u
+
+/* OS-specific ELF program header type (PT_LOOS..PT_HIOS) for .storeld. */
+#define STORELD_PT_STORELD 0x6574534cu
 
 enum storeld_arch {
   STORELD_ARCH_X86_64 = 1,
@@ -42,20 +42,13 @@ struct storeld_header {
   uint32_t arch;
   /* Reserved flags (0). */
   uint32_t flags;
-  /* Exact length of the image file on disk. */
-  uint32_t file_size;
-  /* Total virtual address span mapped in memory (page-aligned). */
-  uint32_t mem_size;
-  /* End of the read-only + executable segment (page-aligned). */
-  uint32_t ro_size;
-  /* Offset of the slot base table (ro_size if nrefs > 0, else 0). */
+  /* Offset of __storeld_slot_bases relative to __storeld_header (0 if nrefs == 0). */
   uint32_t slots_off;
   /* Size of the slot base table in bytes (page-aligned, 0 if nrefs == 0). */
   uint32_t slots_size;
-  /* Offset of writable .data/.bss (ro_size + slots_size, page-aligned). */
-  uint32_t rw_off;
-  /* Offset of the entry point in a root image, or 0 for a library. */
+  /* Offset of the entry point relative to __storeld_header, or 0 for a library. */
   uint32_t entry;
+  /* All table and string offsets below are relative to __storeld_header. */
   uint32_t nrefs;
   uint32_t refs_off;
   uint32_t nimports;
@@ -68,26 +61,28 @@ struct storeld_header {
 
 /* One reference: slot i of a store path is the i-th of these. */
 struct storeld_ref {
-  /* SHA-256 of the referenced image file. */
+  /* SHA-256 of the referenced ELF image file on disk. */
   uint8_t hash[STORELD_HASH_SIZE];
-  /* Offset of the referenced image file path in /nix/store, NUL-terminated. */
+  /* Offset of the referenced ELF path in /nix/store, relative to __storeld_header. */
   uint32_t path_off;
 };
 
-/* One import: resolved once at build time to (slot, offset). */
+/* One import: resolved once at build time to (slot, target ELF vaddr). */
 struct storeld_import {
   /* Index into refs[] and __storeld_slot_bases[]. */
   uint16_t slot;
   uint16_t flags;
-  /* Byte offset of the exported symbol inside the referenced image. */
+  /* Target symbol's ELF vaddr (offset from the referenced ELF's load base). */
   uint32_t offset;
-  /* Offset of the symbol name, NUL-terminated (for audit/diff). */
+  /* Offset of the symbol name, relative to __storeld_header (for audit/diff). */
   uint32_t name_off;
 };
 
 /* One export: read by downstream store paths at build time. */
 struct storeld_export {
+  /* Exported function offset relative to __storeld_header. */
   uint32_t offset;
+  /* Offset of the symbol name, relative to __storeld_header. */
   uint32_t name_off;
 };
 

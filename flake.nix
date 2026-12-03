@@ -38,10 +38,12 @@
       mkStorePathX86 = import ./nix/store-path.nix {
         inherit pkgs storeld;
         toolchain = toolchainX86;
+        storeld-run = loaderX86;
       };
       mkStorePathArm = import ./nix/store-path.nix {
         inherit pkgs storeld;
         toolchain = toolchainArm;
+        storeld-run = loaderArm;
       };
 
       demoX86 = import ./nix/demo.nix { mkStorePath = mkStorePathX86; };
@@ -224,16 +226,27 @@
       };
 
       checks.${system} = {
-        farm-x86_64 = pkgs.runCommand "check-farm-x86_64" { } ''
-          got=$(${lib.getExe runFarmX86} 2>err.txt)
-          cat err.txt
-          test "$got" = "moo"
-          grep -F "3 store paths" err.txt
-          grep -F "2 slot writes" err.txt
-          touch $out
-        '';
+        farm-x86_64 =
+          pkgs.runCommand "check-farm-x86_64" { nativeBuildInputs = [ toolchainX86.bintools ]; }
+            ''
+              # 1. Native Linux execve() via ELF PT_INTERP = storeld-run.
+              native=$(${demoX86.farm}/${demoX86.farm.image})
+              test "$native" = "moo"
+              llvm-readelf -l ${demoX86.farm}/${demoX86.farm.image} | grep -F "storeld-run"
+              # 2. Direct CLI invocation with --verify --stats.
+              got=$(${lib.getExe runFarmX86} 2>err.txt)
+              cat err.txt
+              test "$got" = "moo"
+              grep -F "3 store paths" err.txt
+              grep -F "2 slot writes" err.txt
+              touch $out
+            '';
 
         farm-aarch64 = pkgs.runCommand "check-farm-aarch64" { } ''
+          # 1. Native PT_INTERP execution under qemu-aarch64.
+          native=$(${pkgs.qemu-user}/bin/qemu-aarch64 ${demoArm.farm}/${demoArm.farm.image})
+          test "$native" = "moo"
+          # 2. Direct CLI invocation with --verify --stats.
           got=$(${lib.getExe runFarmArm} 2>err.txt)
           cat err.txt
           test "$got" = "moo"
@@ -263,30 +276,29 @@
           touch $out
         '';
 
-        # Flip 1 byte in a copied dependency and verify --verify refuses to boot.
+        # Flip 1 byte in a copied dependency ELF and verify --verify refuses to boot.
         tampered = pkgs.runCommand "check-tampered" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-          cp ${demoX86.farm}/${demoX86.farm.image} farm.sld
-          cp ${demoX86.cow}/${demoX86.cow.image} cow.sld
-          chmod +w farm.sld cow.sld
+          cp ${demoX86.farm}/${demoX86.farm.image} farm
+          cp ${demoX86.cow}/${demoX86.cow.image} cow.so
+          chmod +w farm cow.so
           python3 - <<'EOF'
           from pathlib import Path
-          import struct
 
-          # Point farm's ref 0 at our local tampered cow.sld while keeping the original hash.
-          cow = bytearray(Path("cow.sld").read_bytes())
+          # Point farm's ref 0 at our local tampered cow.so while keeping the original hash.
+          cow = bytearray(Path("cow.so").read_bytes())
           cow[-1] ^= 0xff
-          Path("cow.sld").write_bytes(cow)
+          Path("cow.so").write_bytes(cow)
 
-          farm = bytearray(Path("farm.sld").read_bytes())
+          farm = bytearray(Path("farm").read_bytes())
           orig = b"${demoX86.cow}/${demoX86.cow.image}"
-          repl = b"./cow.sld" + b"\0" * (len(orig) - len(b"./cow.sld"))
+          repl = b"./cow.so" + b"\0" * (len(orig) - len(b"./cow.so"))
           idx = farm.index(orig)
           farm[idx:idx+len(orig)] = repl
-          Path("farm.sld").write_bytes(farm)
+          Path("farm").write_bytes(farm)
           EOF
 
           set +e
-          ${lib.getExe loaderX86} --verify ./farm.sld > out.txt 2> err.txt
+          ${lib.getExe loaderX86} --verify ./farm > out.txt 2> err.txt
           rc=$?
           set -e
           cat err.txt
@@ -298,7 +310,7 @@
         # Slot base table is mprotect'd PROT_READ before main(); writing to it must SIGSEGV.
         ro-slots = pkgs.runCommand "check-ro-slots" { } ''
           set +e
-          ${lib.getExe loaderX86} ${demoX86.roSlots}/${demoX86.roSlots.image} > out.txt 2> err.txt
+          ${demoX86.roSlots}/${demoX86.roSlots.image} > out.txt 2> err.txt
           rc=$?
           set -e
           grep -F "moo" out.txt
@@ -323,14 +335,18 @@
           touch $out
         '';
 
-        # Ordinary stdenv.mkDerivation + storeldHook produces a directly executable #!storeld-run binary.
-        stdenv-farm = pkgs.runCommand "check-stdenv-farm" { } ''
-          got=$(${farmStdenv}/bin/farm)
-          test "$got" = "moo"
-          ${lib.getExe storeld} audit ${farmStdenv}/bin/farm | tee audit.txt
-          grep -F "libcow.so" audit.txt
-          touch $out
-        '';
+        # Ordinary stdenv.mkDerivation + storeldHook produces a standard Linux ELF with PT_INTERP = storeld-run.
+        stdenv-farm =
+          pkgs.runCommand "check-stdenv-farm" { nativeBuildInputs = [ toolchainX86.bintools ]; }
+            ''
+              got=$(${farmStdenv}/bin/farm)
+              test "$got" = "moo"
+              llvm-readelf -l ${farmStdenv}/bin/farm | grep -F "storeld-run"
+              llvm-readelf --relocs ${farmStdenv}/bin/farm | grep -F "There are no relocations"
+              ${lib.getExe storeld} audit ${farmStdenv}/bin/farm | tee audit.txt
+              grep -F "libcow.so" audit.txt
+              touch $out
+            '';
       };
     };
 }
