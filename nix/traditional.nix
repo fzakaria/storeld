@@ -1,69 +1,71 @@
-# The farm example built the way a RISC-V Linux program is built today:
-# a shared library, and an executable that finds the library by a
-# search path and a file name and calls into it through a PLT and a GOT.
-#
-# Nothing here runs: there is no C library and no dynamic linker to run
-# with. The two files exist so that `readelf` and `objdump` can show
-# what the same source looks like without Xnix.
+# Build the `farm` example as standard Linux ELF shared libraries + executable
+# on x86_64 or aarch64 for side-by-side readelf/objdump comparison against storeld.
 {
   pkgs,
   toolchain,
 }:
 let
   inherit (pkgs) lib;
-  lld = pkgs.llvmPackages.lld;
-
   cflags = [
-    "--target=riscv64-unknown-linux-gnu"
+    "--target=${toolchain.target}"
     "-fPIC"
-    "-O1"
+    "-O2"
     "-ffreestanding"
     "-fno-builtin"
     "-fno-asynchronous-unwind-tables"
+    "-fno-stack-protector"
     "-resource-dir=${toolchain.clang.lib}/lib/clang/${lib.versions.major toolchain.clang.version}"
-    # One address space, so there is nobody to lend to.
-    "-DXNIX_LEGACY"
-    "-I${../include}"
     "-I${../demo/libc}"
     "-I${../demo/farm}"
   ];
 
-  compile = src: ''
-    clang ${lib.escapeShellArgs cflags} -c -o ${baseNameOf src}.o ${src}
-  '';
-
-  cow =
-    pkgs.runCommand "cow-elf"
+  libc =
+    pkgs.runCommand "libc-elf-${toolchain.arch}"
       {
         nativeBuildInputs = [
           toolchain.clang
-          lld
+          toolchain.lld
         ];
       }
       ''
-        ${compile ../demo/farm/cow.c}
+        clang ${lib.escapeShellArgs cflags} -c -o libc.o ${../demo/libc/libc.c}
         mkdir -p $out/lib
-        ld.lld -shared -soname libcow.so -o $out/lib/libcow.so cow.c.o
+        ld.lld -shared -soname libstoreld_libc.so -o $out/lib/libstoreld_libc.so libc.o
+      '';
+
+  cow =
+    pkgs.runCommand "cow-elf-${toolchain.arch}"
+      {
+        nativeBuildInputs = [
+          toolchain.clang
+          toolchain.lld
+        ];
+      }
+      ''
+        clang ${lib.escapeShellArgs cflags} -c -o cow.o ${../demo/farm/cow.c}
+        mkdir -p $out/lib
+        ld.lld -shared -soname libcow.so --enable-new-dtags \
+          -rpath ${libc}/lib -L${libc}/lib -lstoreld_libc \
+          -o $out/lib/libcow.so cow.o
       '';
 
   farm =
-    pkgs.runCommand "farm-elf"
+    pkgs.runCommand "farm-elf-${toolchain.arch}"
       {
         nativeBuildInputs = [
           toolchain.clang
-          lld
+          toolchain.lld
         ];
       }
       ''
-        ${compile ../demo/farm/farm.c}
+        clang ${lib.escapeShellArgs cflags} -c -o farm.o ${../demo/farm/farm.c}
+        clang --target=${toolchain.target} -c -o start.o ${../tools/elf_start.S}
         mkdir -p $out/bin
-
-        # libcow prints through a libc that is not here, so its undefined
-        # symbols are allowed to stay undefined.
-        ld.lld -pie -e main --allow-shlib-undefined --enable-new-dtags \
-          -rpath ${cow}/lib -L${cow}/lib -lcow -o $out/bin/farm farm.c.o
+        ld.lld -pie -e _start --enable-new-dtags \
+          -rpath ${cow}/lib -L${cow}/lib -lcow \
+          -o $out/bin/farm start.o farm.o
       '';
 in
 {
-  inherit cow farm;
+  inherit libc cow farm;
 }

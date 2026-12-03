@@ -1,15 +1,6 @@
-# Formatting first, then `nix flake check`, which boots every scenario:
-#
-#   checks.demo      the backdoored liblzma is denied five ways
-#   checks.clean     the clean liblzma is denied nothing
-#   checks.pwned     one store path for everything, and the backdoor works
-#   checks.tampered  a closure with one byte flipped is refused
-#
-# Each check boots the scenario on QEMU, compares the console against
-# tests/<name>.expect, then boots the scenario on the emulator in emu/
-# and requires the same bytes QEMU printed.
-#
-# The first run builds the patched binutils, which takes a few minutes.
+# Formatting first, then `nix flake check`, which tests x86_64 and aarch64
+# execution, SHA-256 verification, read-only slot tables, storeld diff, and
+# the 5,000-symbol ELF-vs-storeld benchmark.
 name: ci
 
 on:
@@ -24,7 +15,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +29,3 @@ jobs:
 
       - name: Tests
         run: nix flake check -L
-
-      - name: Site
-        run: nix build .#site -L

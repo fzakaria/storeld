@@ -1,5 +1,5 @@
 {
-  description = "A RISC-V extension that keeps the Nix dependency graph alive at run time";
+  description = "Store-path linking for Nix on Linux (x86_64 & aarch64): O(symbols) -> O(store paths)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -15,151 +15,273 @@
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
 
-      # as, ld and objdump that know the Xnix instructions.
-      binutils = import ./nix/binutils.nix { inherit pkgs; };
-      toolchain = import ./nix/toolchain.nix { inherit pkgs binutils; };
-      xnix-ld = import ./nix/xnix-ld.nix { inherit pkgs; };
+      storeld = import ./nix/storeld.nix { inherit pkgs; };
 
-      # Builders: one store path as an image, and a root with its closure.
-      mkStorePath = import ./nix/store-path.nix { inherit pkgs toolchain xnix-ld; };
-      mkClosure = import ./nix/closure.nix { inherit pkgs xnix-ld; };
-
-      demo = import ./nix/demo.nix { inherit pkgs mkStorePath mkClosure; };
-      monitor = import ./nix/monitor.nix {
-        inherit pkgs toolchain;
-        inherit (demo) kernel;
+      toolchainX86 = import ./nix/toolchain.nix {
+        inherit pkgs;
+        arch = "x86_64";
+      };
+      toolchainArm = import ./nix/toolchain.nix {
+        inherit pkgs;
+        arch = "aarch64";
       };
 
-      # The demo closure with one byte of libcrypto changed after the build.
-      tampered = pkgs.runCommand "tampered-closure" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-        mkdir -p $out
-        python3 ${./tests/tamper.py} ${demo.closures.demo}/closure.img \
-          ${demo.libcrypto}/${demo.libcrypto.image} $out/closure.img
-      '';
-
-      # A closure that tests the rules the demo never trips over.
-      probe = import ./nix/probe.nix {
-        inherit mkStorePath mkClosure;
-        inherit (demo) libc;
+      loaderX86 = import ./nix/loader.nix {
+        inherit pkgs;
+        toolchain = toolchainX86;
+      };
+      loaderArm = import ./nix/loader.nix {
+        inherit pkgs;
+        toolchain = toolchainArm;
       };
 
-      # The file to boot for each scenario.
-      scenarios = lib.mapAttrs (_: closure: "${closure}/closure.img") demo.closures // {
-        tampered = "${tampered}/closure.img";
-        probe = "${probe.closure}/closure.img";
+      mkStorePathX86 = import ./nix/store-path.nix {
+        inherit pkgs storeld;
+        toolchain = toolchainX86;
+      };
+      mkStorePathArm = import ./nix/store-path.nix {
+        inherit pkgs storeld;
+        toolchain = toolchainArm;
       };
 
-      run = import ./nix/run.nix { inherit pkgs monitor; };
-      runners = lib.mapAttrs (name: closure: run { inherit name closure; }) scenarios;
+      demoX86 = import ./nix/demo.nix { mkStorePath = mkStorePathX86; };
+      demoArm = import ./nix/demo.nix { mkStorePath = mkStorePathArm; };
 
-      # The farm example as an ordinary RISC-V Linux executable and shared library.
-      traditional = import ./nix/traditional.nix { inherit pkgs toolchain; };
-
-      # A second, much smaller machine than QEMU, which also runs in a browser.
-      emu = import ./nix/emu.nix { inherit pkgs; };
-
-      # The static site, with a playground that boots every scenario in the page.
-      site = import ./nix/site.nix {
-        inherit
-          pkgs
-          toolchain
-          xnix-ld
-          monitor
-          ;
-        emu-wasm = emu.wasm;
-        scenarios =
-          lib.mapAttrs (name: closure: {
-            closure = scenarios.${name};
-            inherit (closure) storePaths;
-          }) demo.closures
-          // {
-            tampered = {
-              closure = scenarios.tampered;
-              inherit (demo.closures.demo) storePaths;
-            };
-          };
+      tradX86 = import ./nix/traditional.nix {
+        inherit pkgs;
+        toolchain = toolchainX86;
+      };
+      tradArm = import ./nix/traditional.nix {
+        inherit pkgs;
+        toolchain = toolchainArm;
       };
 
-      # Wrap a derivation as a `nix run` app.
+      bench = import ./nix/bench.nix {
+        inherit pkgs;
+        toolchain = toolchainX86;
+        mkStorePath = mkStorePathX86;
+        storeld-run = loaderX86;
+        inherit (demoX86) libc;
+      };
+
+      scaleBench = import ./nix/scale-bench.nix {
+        inherit pkgs;
+        toolchain = toolchainX86;
+        mkStorePath = mkStorePathX86;
+        storeld-run = loaderX86;
+        inherit (demoX86) libc;
+      };
+
+      mkRunX86 =
+        {
+          name,
+          root,
+          extraFlags ? "--verify --stats",
+        }:
+        pkgs.writeShellApplication {
+          inherit name;
+          text = ''
+            exec ${lib.getExe loaderX86} ${extraFlags} ${root}/${root.image} "$@"
+          '';
+        };
+
+      mkRunArm =
+        {
+          name,
+          root,
+          extraFlags ? "--verify --stats",
+        }:
+        pkgs.writeShellApplication {
+          inherit name;
+          text = ''
+            exec ${pkgs.qemu-user}/bin/qemu-aarch64 ${lib.getExe loaderArm} ${extraFlags} ${root}/${root.image} "$@"
+          '';
+        };
+
       app = program: {
         type = "app";
         program = lib.getExe program;
       };
+
+      runFarmX86 = mkRunX86 {
+        name = "storeld-farm";
+        root = demoX86.farm;
+      };
+      runFarmArm = mkRunArm {
+        name = "storeld-farm-aarch64";
+        root = demoArm.farm;
+      };
+      runSshdX86 = mkRunX86 {
+        name = "storeld-sshd";
+        root = demoX86.sshd;
+      };
+      runSshdArm = mkRunArm {
+        name = "storeld-sshd-aarch64";
+        root = demoArm.sshd;
+      };
+
+      auditApp = pkgs.writeShellApplication {
+        name = "storeld-audit";
+        text = ''
+          exec ${lib.getExe storeld} audit \
+            ${demoX86.sshd}/${demoX86.sshd.image} \
+            ${demoX86.systemd}/${demoX86.systemd.image} \
+            ${demoX86.libcrypto}/${demoX86.libcrypto.image} \
+            ${demoX86.lzmaClean}/${demoX86.lzmaClean.image} \
+            ${demoX86.libc}/${demoX86.libc.image}
+        '';
+      };
+
+      diffApp = pkgs.writeShellApplication {
+        name = "storeld-diff";
+        text = ''
+          exec ${lib.getExe storeld} diff \
+            ${demoX86.lzmaClean}/${demoX86.lzmaClean.image} \
+            ${demoX86.lzmaBackdoored}/${demoX86.lzmaBackdoored.image}
+        '';
+      };
     in
     {
       packages.${system} = {
-        inherit
-          binutils
-          xnix-ld
-          monitor
-          site
-          ;
-        emu = emu.native;
-        emu-wasm = emu.wasm;
-        farm-elf = traditional.farm;
-        cow-elf = traditional.cow;
+        inherit storeld;
+        storeld-run = loaderX86;
+        storeld-run-aarch64 = loaderArm;
+        farm-x86_64 = demoX86.farm;
+        farm-aarch64 = demoArm.farm;
+        farm-elf-x86_64 = tradX86.farm;
+        farm-elf-aarch64 = tradArm.farm;
+        sshd-x86_64 = demoX86.sshd;
+        sshd-aarch64 = demoArm.sshd;
+        bench = bench.runner;
+        bench-scale = scaleBench.runner;
+        default = bench.runner;
+      };
 
-        default = runners.demo;
-      }
-      // lib.mapAttrs' (name: closure: lib.nameValuePair "closure-${name}" closure) demo.closures;
-
-      # `nix run .#demo`, `.#clean`, `.#pwned`, `.#farm`, `.#tampered` and `.#probe` boot a scenario on QEMU.
-      apps.${system} = lib.mapAttrs (_: app) runners // {
-        default = app runners.demo;
-
-        # Print what every store path of the demo references and imports (`nix run .#audit`).
-        audit = app (
-          pkgs.writeShellApplication {
-            name = "audit";
-            text = ''
-              exec ${lib.getExe xnix-ld} audit ${
-                lib.concatMapStringsSep " " (path: "${path}/${path.image}") demo.closures.demo.storePaths
-              }
-            '';
-          }
-        );
-
-        # Serve the site at http://localhost:8000 (`nix run .#serve`).
-        serve = app (import ./nix/serve.nix { inherit pkgs site; });
+      apps.${system} = {
+        default = app runSshdX86;
+        sshd = app runSshdX86;
+        sshd-aarch64 = app runSshdArm;
+        farm = app runFarmX86;
+        farm-aarch64 = app runFarmArm;
+        bench = app bench.runner;
+        bench-scale = app scaleBench.runner;
+        audit = app auditApp;
+        diff = app diffApp;
       };
 
       formatter.${system} = import ./nix/formatter.nix { inherit pkgs; };
 
       devShells.${system}.default = pkgs.mkShell {
         packages = [
-          binutils
-          toolchain.clang
-          xnix-ld
-          emu.native
-          pkgs.qemu
+          storeld
+          loaderX86
+          toolchainX86.clang
+          toolchainX86.lld
+          toolchainX86.bintools
+          pkgs.qemu-user
           pkgs.python3
         ];
       };
 
-      # Each scenario boots on QEMU and prints what tests/<name>.expect says.
-      # The small machine then has to print the same bytes QEMU did.
-      checks.${system} =
-        lib.mapAttrs (
-          name: runner:
-          pkgs.runCommand "check-${name}" { } ''
-            ${lib.getExe runner} > qemu.txt || true
-            cat qemu.txt
-            ${pkgs.runtimeShell} ${./tests/check.sh} qemu.txt ${./tests + "/${name}.expect"}
+      checks.${system} = {
+        farm-x86_64 = pkgs.runCommand "check-farm-x86_64" { } ''
+          got=$(${lib.getExe runFarmX86} 2>err.txt)
+          cat err.txt
+          test "$got" = "moo"
+          grep -F "3 store paths" err.txt
+          grep -F "2 slot writes" err.txt
+          touch $out
+        '';
 
-            ${lib.getExe emu.native} ${monitor}/monitor.bin ${scenarios.${name}} > emu.txt || true
-            diff qemu.txt emu.txt
-            touch $out
-          ''
-        ) runners
-        // {
-          # Importing shared code from a reference that is not trusted fails the build.
-          untrusted =
-            pkgs.runCommand "check-untrusted" { failed = pkgs.testers.testBuildFailure probe.untrusting; }
-              ''
-                grep -F "their reference is not trusted" $failed/testBuildFailure.log
-                touch $out
-              '';
-        };
+        farm-aarch64 = pkgs.runCommand "check-farm-aarch64" { } ''
+          got=$(${lib.getExe runFarmArm} 2>err.txt)
+          cat err.txt
+          test "$got" = "moo"
+          grep -F "3 store paths" err.txt
+          grep -F "2 slot writes" err.txt
+          touch $out
+        '';
 
+        sshd-x86_64 = pkgs.runCommand "check-sshd-x86_64" { } ''
+          ${lib.getExe runSshdX86} > out.txt 2> err.txt
+          cat err.txt
+          cat out.txt
+          grep -F "sshd: alice from 198.51.100.7: accepted" out.txt
+          grep -F "sshd: root from 203.0.113.66: denied" out.txt
+          grep -F "systemd: READY=1" out.txt
+          grep -F "root sha256:" err.txt
+          touch $out
+        '';
+
+        sshd-aarch64 = pkgs.runCommand "check-sshd-aarch64" { } ''
+          ${lib.getExe runSshdArm} > out.txt 2> err.txt
+          cat err.txt
+          cat out.txt
+          grep -F "sshd: alice from 198.51.100.7: accepted" out.txt
+          grep -F "sshd: root from 203.0.113.66: denied" out.txt
+          grep -F "systemd: READY=1" out.txt
+          touch $out
+        '';
+
+        # Flip 1 byte in a copied dependency and verify --verify refuses to boot.
+        tampered = pkgs.runCommand "check-tampered" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          cp ${demoX86.farm}/${demoX86.farm.image} farm.sld
+          cp ${demoX86.cow}/${demoX86.cow.image} cow.sld
+          chmod +w farm.sld cow.sld
+          python3 - <<'EOF'
+          from pathlib import Path
+          import struct
+
+          # Point farm's ref 0 at our local tampered cow.sld while keeping the original hash.
+          cow = bytearray(Path("cow.sld").read_bytes())
+          cow[-1] ^= 0xff
+          Path("cow.sld").write_bytes(cow)
+
+          farm = bytearray(Path("farm.sld").read_bytes())
+          orig = b"${demoX86.cow}/${demoX86.cow.image}"
+          repl = b"./cow.sld" + b"\0" * (len(orig) - len(b"./cow.sld"))
+          idx = farm.index(orig)
+          farm[idx:idx+len(orig)] = repl
+          Path("farm.sld").write_bytes(farm)
+          EOF
+
+          set +e
+          ${lib.getExe loaderX86} --verify ./farm.sld > out.txt 2> err.txt
+          rc=$?
+          set -e
+          cat err.txt
+          test "$rc" -eq 126
+          grep -F "REFUSED" err.txt
+          touch $out
+        '';
+
+        # Slot base table is mprotect'd PROT_READ before main(); writing to it must SIGSEGV.
+        ro-slots = pkgs.runCommand "check-ro-slots" { } ''
+          set +e
+          ${lib.getExe loaderX86} ${demoX86.roSlots}/${demoX86.roSlots.image} > out.txt 2> err.txt
+          rc=$?
+          set -e
+          grep -F "moo" out.txt
+          # 139 = 128 + SIGSEGV (11)
+          test "$rc" -eq 139
+          touch $out
+        '';
+
+        # Diffing clean vs compromised xz flags the added libc ref and run_shell import.
+        diff-xz = pkgs.runCommand "check-diff-xz" { } ''
+          ${lib.getExe diffApp} > diff.txt
+          cat diff.txt
+          grep -F "+ ref" diff.txt
+          grep -F "+ import run_shell" diff.txt
+          touch $out
+        '';
+
+        # End-to-end verification of the 5,000-symbol ELF vs storeld benchmark.
+        bench = pkgs.runCommand "check-bench" { } ''
+          ${lib.getExe bench.runner} --spawns 20 --rounds 50 --json bench.json | tee bench.txt
+          grep -F "storeld (storeld-run)" bench.txt
+          touch $out
+        '';
+      };
     };
 }

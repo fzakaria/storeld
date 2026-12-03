@@ -1,55 +1,37 @@
-# Build one store path as an Xnix image.
+# Build one Nix store path as an storeld image (x86_64 or aarch64).
 #
-# The references are built first, as they are for any Nix derivation.
-# Their images are finished bytes, so this build reads the offset of
-# every symbol it imports straight out of them, and their hashes go
-# into the image as its references.
+# References are already built in /nix/store, so every imported symbol
+# resolves at build time to a constant (slot, offset) pair and its stock-ISA
+# stub loads from __storeld_slot_bases[slot].
 {
   pkgs,
   toolchain,
-  xnix-ld,
+  storeld,
 }:
 {
   name,
-  # C sources.
   srcs ? [ ],
-  # Store paths this one may call. The position in the list is the slot.
   references ? [ ],
-  # Functions other store paths may call. The code runs as this store path.
   exports ? [ ],
-  # Functions other store paths may borrow. The code runs as its caller,
-  # with the caller's memory and none of this store path's data.
-  sharedExports ? [ ],
-  # References whose shared code may run as this store path.
-  trusts ? [ ],
-  # The exported function a machine starts in, for a root.
+  exportAll ? false,
   entry ? null,
-  # Headers for the store paths built against this one.
   headers ? [ ],
-  # Extra include directories and flags for this build only.
   includes ? [ ],
   cflags ? [ ],
-  # "store-path", or "kernel" for the system call interface.
-  kind ? "store-path",
-  # For a kernel: system call names and their numbers.
-  syscalls ? { },
 }:
 let
   inherit (pkgs) lib;
-  image = "lib/${name}.xnix";
-  as = "${toolchain.prefix}as";
-
+  image = "lib/${name}.sld";
   includeFlags = map (dir: "-I${dir}") (
     [ ../include ] ++ includes ++ map (ref: "${ref.dev}/include") references
   );
 in
 pkgs.stdenvNoCC.mkDerivation {
-  inherit name;
+  name = "${name}-${toolchain.arch}";
   dontUnpack = true;
 
-  # `out` is the image and nothing else, so the references Nix records
-  # for `out` are exactly the references in the image's header. Headers,
-  # the ELF and the generated assembly are for builds and for people.
+  # `out` contains ONLY the image file so `nix-store --query --references`
+  # reflects the exact reference graph embedded in the image header.
   outputs = [
     "out"
     "dev"
@@ -57,51 +39,55 @@ pkgs.stdenvNoCC.mkDerivation {
 
   nativeBuildInputs = [
     toolchain.clang
-    toolchain.binutils
-    xnix-ld
+    toolchain.lld
+    toolchain.bintools
+    storeld
   ];
 
   buildPhase = ''
     runHook preBuild
 
-    # The store path's own headers, under the names its sources include.
     mkdir -p self
     ${lib.concatMapStringsSep "\n" (header: "cp ${header} self/${baseNameOf header}") headers}
 
-    # C to assembly with clang, assembly to objects with the patched as.
     objects=()
     ${lib.concatMapStringsSep "\n" (src: "cp ${src} ${baseNameOf src}") srcs}
     for src in ${lib.escapeShellArgs (map baseNameOf srcs)}; do
-      base=$(basename "$src" .c)
-      clang ${lib.escapeShellArgs (toolchain.cflags ++ cflags ++ includeFlags)} -Iself \
-        -S -fno-integrated-as -o "$base.s" "$src"
-      ${as} -march=${toolchain.march}_xnix -mno-relax -o "$base.o" "$base.s"
+      case "$src" in
+        *.S|*.s)
+          base=$(basename "$src" | sed 's/\.[Ss]$//')
+          clang --target=${toolchain.target} -c -o "$base.o" "$src"
+          ;;
+        *)
+          base=$(basename "$src" .c)
+          clang ${lib.escapeShellArgs (toolchain.cflags ++ cflags ++ includeFlags)} -Iself \
+            -c -o "$base.o" "$src"
+          ;;
+      esac
       objects+=("$base.o")
     done
 
-    # An image is never patched at load time, so no object may ask for that.
+    # Reject any load-time absolute relocations.
     if [ ''${#objects[@]} -gt 0 ]; then
-      xnix-ld check --readelf ${toolchain.prefix}readelf "''${objects[@]}"
+      storeld check --readelf llvm-readelf "''${objects[@]}"
     fi
 
-    # The header, one stub per import and one thunk per export.
-    xnix-ld glue \
-      --name "$out" \
-      --kind ${kind} \
-      --nm ${toolchain.prefix}nm \
+    # Emit header, slot base table, and stock-ISA import stubs.
+    storeld glue \
+      --arch ${toolchain.arch} \
+      --name "$out/${image}" \
+      --nm llvm-nm \
       ${lib.concatMapStringsSep " " (ref: "--ref ${ref}/${ref.image}") references} \
       ${lib.concatMapStringsSep " " (symbol: "--export ${symbol}") exports} \
-      ${lib.concatMapStringsSep " " (symbol: "--share ${symbol}") sharedExports} \
-      ${lib.concatMapStringsSep " " (ref: "--trust ${ref}/${ref.image}") trusts} \
-      ${lib.concatStringsSep " " (lib.mapAttrsToList (n: v: "--syscall ${n}=${toString v}") syscalls)} \
+      ${lib.optionalString exportAll "--export-all"} \
       ${lib.optionalString (entry != null) "--entry ${entry}"} \
       -o glue.s "''${objects[@]}"
-    ${as} -march=${toolchain.march}_xnix -mno-relax -o glue.o glue.s
+    clang --target=${toolchain.target} -c -o glue.o glue.s
 
-    # Link at address 0, then keep only the bytes.
-    ${toolchain.prefix}ld --no-relax -T ${xnix-ld}/share/xnix/image.ld \
+    # Link at address 0, then extract flat binary bytes.
+    ld.lld -static -nostdlib --build-id=none -e __storeld_header -T ${storeld}/share/storeld/image.ld \
       -o image.elf glue.o "''${objects[@]}"
-    ${toolchain.prefix}objcopy -O binary image.elf image.bin
+    llvm-objcopy -O binary image.elf image.bin
 
     runHook postBuild
   '';
@@ -109,18 +95,16 @@ pkgs.stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
 
-    mkdir -p $out/lib $dev/include $dev/share/xnix
-    xnix-ld seal image.bin -o $out/${image}
+    mkdir -p $out/lib $dev/include $dev/share/storeld
+    storeld seal image.bin -o $out/${image}
 
-    # objdump reads the ELF, and glue.s shows what the link step wrote.
-    cp image.elf $dev/share/xnix/image.elf
-    cp glue.s $dev/share/xnix/glue.s
+    cp image.elf $dev/share/storeld/image.elf
+    cp glue.s $dev/share/storeld/glue.s
     cp -r self/. $dev/include/
 
     runHook postInstall
   '';
 
-  # stdenv's fixup would strip and patch files that have to stay as built.
   dontFixup = true;
 
   passthru = {
@@ -129,7 +113,7 @@ pkgs.stdenvNoCC.mkDerivation {
       references
       srcs
       headers
-      kind
       ;
+    inherit (toolchain) arch;
   };
 }
